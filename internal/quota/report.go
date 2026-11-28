@@ -747,7 +747,7 @@ func Build(db Querier, p Projects, now time.Time) (*Report, error) {
 		return nil, err
 	}
 	shares, entWeek, entDay := map[string]float64{}, map[string]float64{}, map[string]float64{}
-	newestOpen := map[string]time.Time{}       // per persona: newest request of a session the sampler should cover
+	newestOpen := map[string]time.Time{}       // per persona: newest request of a session not on a known Max login
 	newestMax := map[string]time.Time{}        // per login ("" when its line names none): newest Max request
 	maxBy := map[string]map[string]time.Time{} // per login, per project: newest Max request
 	unknown := map[string]bool{}
@@ -806,12 +806,18 @@ func Build(db Querier, p Projects, now time.Time) (*Report, error) {
 				rep.spentAny = t
 			}
 		}
-		// Every session that is not known to be on enterprise needs statusline lines: a Max session for its share,
-		// an unknown one for its account (a persona whose statusline never ran leaves all its sessions unknown).
-		if account != "enterprise" && t.After(newestOpen[s.persona]) {
+		// A request on a known Max login is covered by that login's newest sample from any source, persona or machine
+		// (loginStale; 11-28: work's T3 threads on max1 read "last statusline line 20:19" and STALE every hour while a
+		// personal tab measured max1 6 min before). Every other session not known to be on enterprise needs a line of its
+		// own persona to tell its account (a persona whose statusline never ran leaves all its sessions unknown).
+		// Known gap (review 11-28 P2): the login is the session's newest line at any age, so a session that moves account
+		// while its persona's statusline is dead still counts to the old login; the store cannot tell a T3 thread from a
+		// tab, which a per-session check would need.
+		l := s.login(t)
+		if account != "enterprise" && (account != "max" || l == "") && t.After(newestOpen[s.persona]) {
 			newestOpen[s.persona] = t
 		}
-		if l := s.login(t); account == "max" {
+		if account == "max" {
 			if t.After(newestMax[l]) {
 				newestMax[l] = t
 			}

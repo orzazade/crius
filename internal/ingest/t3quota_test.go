@@ -353,3 +353,67 @@ func TestT3QuotaLogsNeverWrittenAreSaidButNoFailedLook(t *testing.T) {
 		t.Errorf("want the missing log folder said on a complete run, got status %s, %q", st.Status, st.Warnings)
 	}
 }
+
+// staleCase is 11-28 (STALE at 15:16, 18:54, 21:17): the work persona runs as T3 threads on max1, so it has no
+// statusline, and T3 logs a rate_limit_event only now and then. Its newest line is 58 min old (20:19 at 21:17) while its
+// requests ran 1 min ago; another persona's session on the same login max1 was measured at freshAt. workBy says where
+// work's line came from: "t3" (a rate_limit_event) or "statusline"; freshBy where max1's other sample came from.
+func staleCase(t *testing.T, workBy, freshBy string, freshAt time.Time) (*ic, string) {
+	x := quotaCase(t)
+	d1 := filepath.Join(x.root, "cfg-max1")
+	l1 := x.signIn(d1, "u-fake-1")
+	testutil.Write(t, filepath.Join(x.home, "accounts.toml"), "[[account]]\nname = \"max1\"\nplan = \"max\"\ndirs = [\""+d1+"\"]\n")
+	t3Settings(t, map[string]string{"i-max1": d1})
+	reset := qNow.Add(3 * 24 * time.Hour)
+	work, other := sid(1), sid(2)
+	x.session("work", work, "/work/axi", "", qNow.Add(-58*time.Minute), qNow.Add(-time.Minute))
+	x.session("personal", other, "/work/demo", "", qNow.Add(-2*time.Hour))
+	var events string
+	sample := func(by, s, persona string, at time.Time) {
+		if by == "t3" {
+			x.hookRecord(s, d1, "thread:fake-"+s[len(s)-1:])
+			events += t3Event(at, "i-max1", s, "e-"+s, 0.44, reset)
+			return
+		}
+		l := sampleAt(s, at, 44, reset)
+		l.Persona, l.Login, l.Dir = persona, l1, d1
+		x.spool(l)
+	}
+	sample(workBy, work, "work", qNow.Add(-58*time.Minute))
+	sample(freshBy, other, "personal", freshAt)
+	testutil.Write(t, filepath.Join(t3Logs(t), "events.thread-fake.log"), events)
+	return x, l1
+}
+
+// Red first (11-28): the stale check was per persona, so work read "last statusline line 20:19" and STALE woke Crius
+// every hour although max1, the login its threads run on, was measured 6 min before by another source. A request is
+// covered by the newest sample of its own login, from any source and any persona.
+func TestAStaleLineIsCoveredByAFreshSampleOfTheSameLogin(t *testing.T) {
+	for _, c := range []struct{ workBy, freshBy string }{
+		{"t3", "statusline"}, // 11-28: work's threads, a personal tab's statusline line on max1
+		{"statusline", "t3"}, // work's tab, a personal T3 thread on max1
+	} {
+		t.Run(c.workBy+" stale, "+c.freshBy+" fresh", func(t *testing.T) {
+			x, _ := staleCase(t, c.workBy, c.freshBy, qNow.Add(-6*time.Minute))
+			x.run()
+			if rep := x.report(); len(rep.Stale) != 0 {
+				t.Errorf("Stale = %q, want none: max1's newest sample is 6 min old", rep.Stale)
+			}
+			if a := grepAlerts(x.alerts(), "quota/max STALE"); len(a) != 0 {
+				t.Errorf("want no STALE alert, got %q", a)
+			}
+		})
+	}
+}
+
+// Both sources old while requests run: the guard is blind, and says so, naming the login (silent success is the worst bug).
+func TestBothSourcesStaleIsStillStale(t *testing.T) {
+	x, _ := staleCase(t, "t3", "statusline", qNow.Add(-50*time.Minute))
+	x.run()
+	if a := grepAlerts(x.alerts(), "quota/max STALE"); len(a) != 1 || !strings.Contains(a[0], "max account max1: newest current-epoch sample") {
+		t.Fatalf("want one STALE alert naming max1, got %q", x.alerts())
+	}
+	if rep := x.report(); rep.Status != "partial" || len(rep.Stale) != 1 {
+		t.Errorf("status %s, Stale %q: want partial with max1 stale", rep.Status, rep.Stale)
+	}
+}
