@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ func threadHome(t *testing.T, roles ...string) string {
 func t3Wakes(f *fake, has ...string) []string {
 	var out []string
 	for _, s := range f.sent {
-		if strings.Contains(s, "T3 thread") && (has == nil || strings.Contains(s, has[0])) {
+		if (strings.Contains(s, "T3 thread") || strings.Contains(s, "STALL ")) && (has == nil || strings.Contains(s, has[0])) {
 			out = append(out, s)
 		}
 	}
@@ -56,7 +57,7 @@ func TestAnIdleT3ThreadWakesCriusOncePerIdleSpell(t *testing.T) {
 	f := &fake{threads: map[string]T3Thread{
 		"th-api":  {Status: "completed", Updated: t0.Add(-20 * time.Minute), LastReply: longReply},
 		"th-ms":   {Status: "completed", Updated: t0.Add(-20 * time.Minute), LastReply: "G150 runs as job bmjw2a8vk. ⏳"},
-		"th-qa":   {Status: "running", Active: true, Updated: t0.Add(-30 * time.Minute), LastReply: "done ✅"},
+		"th-qa":   {Status: "running", Active: true, Updated: t0, LastReply: "done ✅"},
 		"th-lead": {Status: "completed", Updated: t0.Add(-time.Hour), LastReply: "done ✅"},
 	}}
 	runOnce(t, home, f, t0)
@@ -526,5 +527,102 @@ func TestARoleFileOnAnOlderClosedSessionStaysClosed(t *testing.T) {
 	runOnce(t, home, f, t0)
 	if w := t3Wakes(f, "th-qa)"); len(w) != 0 {
 		t.Errorf("a role on a closed session woke Crius: %q", w)
+	}
+}
+
+func stallWakes(f *fake, id string) []string {
+	var out []string
+	for _, s := range f.sent {
+		if strings.Contains(s, "STALL ") && strings.Contains(s, "thread "+id+":") {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// 11-26: the Quotes lead, a T3 thread, sat 2h40 in one turn: its transcript stopped at 20:11 inside an az command, the
+// thread still showed an open run, and nothing woke Crius (found by hand at 22:55). A thread whose run is open and has
+// not changed for over 90 min wakes Crius once per stall; one under 90 min stays quiet (T3 does not move updatedAt while
+// one command runs, and a heavy job may run 60 min).
+func TestAT3ThreadWithAnOpenRunThatStopsChangingWakesCriusOnce(t *testing.T) {
+	home := threadHome(t, "api", "ms")
+	f := &fake{threads: map[string]T3Thread{
+		"th-api": {Status: "running", Active: true, Updated: t0.Add(-91 * time.Minute), LastReply: "running az"},
+		"th-ms":  {Status: "running", Active: true, Updated: t0.Add(-89 * time.Minute), LastReply: "running the suite"},
+	}}
+	runOnce(t, home, f, t0)
+	w := stallWakes(f, "th-api")
+	if len(w) != 1 || !strings.Contains(w[0], "STALL quotes:api thread th-api: run open, no change for 91 min") {
+		t.Fatalf("want one stall wake for th-api, got %q (all: %q)", w, f.sent)
+	}
+	if w := stallWakes(f, "th-ms"); len(w) != 0 {
+		t.Fatalf("a run quiet 89 min woke Crius: %q", w)
+	}
+	f.threads["th-ms"] = T3Thread{Status: "running", Active: true, Updated: t0.Add(4 * time.Minute)} // it moved on
+	for _, m := range []time.Duration{5, 10, 15, 20, 25} {                                           // the 5-minute sweeps
+		runOnce(t, home, f, t0.Add(m*time.Minute))
+	}
+	if w := stallWakes(f, "th-api"); len(w) != 1 {
+		t.Fatalf("one stall woke Crius %d times: %q", len(w), w)
+	}
+	if w := stallWakes(f, "th-ms"); len(w) != 0 {
+		t.Fatalf("a run that moved woke Crius: %q", w)
+	}
+	// it moved, then stopped again: a new stall
+	f.threads["th-api"] = T3Thread{Status: "running", Active: true, Updated: t0.Add(26 * time.Minute)}
+	runOnce(t, home, f, t0.Add(120*time.Minute))
+	if w := stallWakes(f, "th-api"); len(w) != 2 || !strings.Contains(w[1], "no change for 94 min") {
+		t.Fatalf("a second stall: %q", w)
+	}
+}
+
+// Review of the stall check: a role whose WAIT still runs stays quiet with a stalled run too, as with an idle one; a run
+// blocked on a wait for another thread is named so Crius can judge it.
+func TestAStalledT3RunOnAWaitStaysQuietAndAThreadWaitIsNamed(t *testing.T) {
+	home := threadHome(t, "api", "ms")
+	f := &fake{threads: map[string]T3Thread{
+		"th-api": {Status: "running", Active: true, Updated: t0.Add(-100 * time.Minute)},
+		"th-ms":  {Status: "running", Active: true, WaitsOnThread: true, Updated: t0.Add(-100 * time.Minute), LastReply: "waiting on qa"},
+	}}
+	testutil.Write(t, filepath.Join(home, "bus", "quotes.log"),
+		stamp(t0.Add(-31*time.Minute))+" WAIT quotes:api -> quotes:lead — waiting for the env004 deploy\n")
+	runOnce(t, home, f, t0)
+	if w := stallWakes(f, "th-api"); len(w) != 0 {
+		t.Errorf("a stalled run on a running WAIT woke Crius: %q", w)
+	}
+	if w := stallWakes(f, "th-ms"); len(w) != 1 || !strings.Contains(w[0], "blocked on a wait for another thread") ||
+		!strings.Contains(w[0], "Last reply: waiting on qa") {
+		t.Errorf("a run blocked on a thread wait: %q", w)
+	}
+}
+
+// Review of the stall check (P2): a run blocked on a wait for a child thread (a QA subagent the lead waits on) makes no
+// step of its own while the child works, so the child's last change counts as its progress: a child that moved within
+// 90 min keeps it quiet; on another machine the child is read there too. A child that stopped too is a stall.
+func TestAStalledT3RunWaitingOnAChildThatMovesStaysQuiet(t *testing.T) {
+	home := remoteHome(t, "quotes:lead legion mcp:q1\n", "ms", "api")
+	wait := func(child string) T3Thread {
+		return T3Thread{Status: "running", Active: true, WaitsOnThread: true, Updated: t0.Add(-100 * time.Minute),
+			Tasks: []T3Task{{ID: "t1", Kind: "command"}, {ID: "t2", Kind: "subagent", Child: child}}}
+	}
+	f := &fake{threads: map[string]T3Thread{
+		"th-ms": wait("th-qa"), "th-qa": {Status: "running", Active: true, Updated: t0.Add(-5 * time.Minute)},
+		"th-api":        wait("th-gone"), // its child cannot be read: the stall is said
+		"legion/mcp:q1": wait("mcp:qa"), "legion/mcp:qa": {Status: "running", Active: true, Updated: t0.Add(-2 * time.Minute)},
+	}}
+	runOnce(t, home, f, t0)
+	if w := stallWakes(f, "th-ms"); len(w) != 0 {
+		t.Errorf("a run waiting on a moving child woke Crius: %q", w)
+	}
+	if w := stallWakes(f, "mcp:q1 on legion"); len(w) != 0 || !slices.Contains(f.read, "legion/mcp:qa") {
+		t.Errorf("a Legion run waiting on a moving child: %q (read %q)", w, f.read)
+	}
+	if w := stallWakes(f, "th-api"); len(w) != 1 || !strings.Contains(w[0], "blocked on a wait for another thread") {
+		t.Errorf("a run waiting on a child that cannot be read: %q", w)
+	}
+	f.threads["th-qa"] = T3Thread{Status: "running", Active: true, Updated: t0.Add(-95 * time.Minute)}
+	runOnce(t, home, f, t0.Add(5*time.Minute))
+	if w := stallWakes(f, "th-ms"); len(w) != 1 || !strings.Contains(w[0], "no change for 100 min") {
+		t.Errorf("a run waiting on a child that stopped too: %q", w)
 	}
 }

@@ -80,6 +80,8 @@ type Show struct {
 		UpdatedAt   string  `json:"updatedAt"`
 		Settled     bool    `json:"settled"`
 		Archived    bool    `json:"archived"`
+		// the open run waits on another thread (a T3 thread wait); null when no run is open
+		WaitsOn bool `json:"blockedOnThreadWait"`
 		// "subagent" for a thread T3 started with delegate_task, "fork" for a fork, null for a top-level thread
 		RelationshipToParent string `json:"relationshipToParent"`
 		// the thread's own background jobs still running (a command or a test run it started); T3 wakes it when one ends

@@ -27,10 +27,6 @@ var t3Budget = 4 * time.Minute
 // t3Until is when this run's t3Budget ends, set by its first call.
 var t3Until time.Time
 
-// t3Messages is how many of a thread's latest messages are read to find its last reply: a reply comes as several
-// assistant messages, and a message sent to the thread may follow it.
-const t3Messages = "10"
-
 // thread reads a T3 Code thread with `t3 thread show --json`: the t3 in the Crius bin folder when there is one (nvm keeps
 // t3 off launchd's PATH), else t3 on the PATH.
 func thread(id string) (wakewatch.T3Thread, error) {
@@ -42,7 +38,7 @@ func thread(id string) (wakewatch.T3Thread, error) {
 	if limit <= 0 {
 		return wakewatch.T3Thread{}, fmt.Errorf("t3 thread show: %w (all %s of it)", wakewatch.ErrT3BudgetSpent, t3Budget)
 	}
-	out, errOut, err := t3cli.Run(t3cli.Bin(store.Home(), "t3"), limit, "", "thread", "show", "--json", "--messages", t3Messages, id)
+	out, errOut, err := t3cli.Run(t3cli.Bin(store.Home(), "t3"), limit, "", "thread", "show", "--json", "--messages", wakewatch.T3Messages, id)
 	if err != nil {
 		switch {
 		case errors.Is(err, t3cli.ErrNoAnswer) && limit < t3Timeout: // t3 never had its full limit: no hang
@@ -54,6 +50,19 @@ func thread(id string) (wakewatch.T3Thread, error) {
 		return wakewatch.T3Thread{}, fmt.Errorf("t3 thread show: %w: %s", err, t3cli.FirstLine(errOut, out)) // a stack trace after it says no more
 	}
 	return parseThread(out)
+}
+
+// remoteThread reads a T3 Code thread on another machine: that machine's own t3 over its ssh wrapper (wakewatch.T3Remote).
+// A read that gets no answer is ErrT3NoAnswer, so the other threads there are not read on this run.
+func remoteThread(host, id string) (wakewatch.T3Thread, error) {
+	b, err := onHost(host, wakewatch.T3Remote(id))
+	if errors.Is(err, errNoAnswer) {
+		err = fmt.Errorf("%w (%v)", wakewatch.ErrT3NoAnswer, signinWait)
+	}
+	if err != nil {
+		return wakewatch.T3Thread{}, fmt.Errorf("t3 thread show on %s: %w", host, err)
+	}
+	return parseThread(b)
 }
 
 // parseThread reads what `t3 thread show --json` prints. JSON that has no thread or no update time is an error: the
@@ -72,7 +81,7 @@ func parseThread(b []byte) (wakewatch.T3Thread, error) {
 	}
 	th := wakewatch.T3Thread{Status: v.Thread.Status, Active: v.Thread.ActiveRunID != nil && *v.Thread.ActiveRunID != "",
 		Pending: v.Thread.Pending, Updated: at, Settled: v.Thread.Settled || v.Thread.Archived,
-		Child: v.Thread.RelationshipToParent == "subagent"}
+		Child: v.Thread.RelationshipToParent == "subagent", WaitsOnThread: v.Thread.WaitsOn}
 	if v.Thread.LatestRunID != nil {
 		th.Run = *v.Thread.LatestRunID
 	}

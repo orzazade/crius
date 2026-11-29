@@ -122,6 +122,8 @@ type Deps struct {
 	Claudes func() ([]Claude, error)
 	// Thread reads one T3 Code thread (t3Idle).
 	Thread func(id string) (T3Thread, error)
+	// RemoteThread reads one T3 Code thread on another machine (a host of Remotes) through that machine's own t3 (t3Idle).
+	RemoteThread func(host, id string) (T3Thread, error)
 	// Signin gives `claude auth status` (JSON) of one Max account, read on its own machine (signin.go).
 	Signin func(a Account) ([]byte, error)
 	// Login gives the login of one Max account's config dir (quota.LoginOf; LoginRemote on another machine).

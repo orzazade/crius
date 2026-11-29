@@ -48,7 +48,8 @@ func CriusThread(home string) (string, error) {
 // for a parent thread with delegate_task (relationshipToParent "subagent"): T3 hands its result to that parent.
 // Background names the thread's own background jobs still running (pendingBackgroundTasks, "<taskId> (<description>)"):
 // T3 wakes the thread when one ends. Tasks are the same jobs with their kind. Run names its latest run: a new one is a new
-// turn, while Updated also moves with no turn (11-23: T3 moved it 30 min after a run ended).
+// turn, while Updated also moves with no turn (11-23: T3 moved it 30 min after a run ended). WaitsOnThread says its
+// open run is blocked on a wait for another thread (blockedOnThreadWait), so the run may not change for long.
 type T3Thread struct {
 	Status     string
 	Active     bool
@@ -61,6 +62,8 @@ type T3Thread struct {
 	Background []string
 	Tasks      []T3Task
 	Run        string
+	// WaitsOnThread: the open run waits on another thread (blockedOnThreadWait)
+	WaitsOnThread bool
 }
 
 // T3Task is one of a thread's background jobs in T3: Child is the thread of a subagent.
@@ -89,6 +92,11 @@ const (
 	t3IdleAfter = 10 * time.Minute // a thread whose last reply ends on neither ⏳ nor ❓ (✅ or none), or that waits on a request
 	t3WaitAfter = 45 * time.Minute // a thread whose last reply ends on ⏳, with no bus line from its role in that time
 	t3Tail      = 80               // how much of the last reply the alert quotes, in characters
+	// t3StallAfter: a thread whose run is open, with no open request, and that has not changed in that time is a hung turn.
+	// T3 moves updatedAt at each step of a run, not while one command or foreground subagent runs (11-29: it stayed at a
+	// 70 s command's start), so the limit sits above the longest job a turn runs in the foreground (heavy.ts stops a job
+	// at 60 min); the 11-26 hang lasted 2h40.
+	t3StallAfter = 90 * time.Minute
 )
 
 // RoleThread is roleThread, for outbox: crius-say and crius-send find a role's thread as this watch does.
@@ -165,18 +173,36 @@ func newestThread(home, project, role string, r sessionstate.State, states []ses
 // (builderLook.verdict), whatever its reply or a WAIT line says, once per stretch (builderSpell). Parked, closed and settled
 // ones and one on an open request are treated as above; the marks, the 45 min, the WAIT and the other holds are not for it.
 func t3Idle(d Deps, st *state, ss []Session, sesErr error, watch projects, park parked, prompted map[string]bool) [][2]string {
-	if d.Thread == nil {
+	return t3Threads(d, st, ss, sesErr, watch, park, prompted, true)
+}
+
+// t3Threads is t3Idle. mac false leaves out the Mac's threads and reads only those of RemoteThreadsFile (T3RemoteDry).
+//
+// A thread with an open run and no open request that has not changed for over t3StallAfter is a hung turn (11-26: the
+// Quotes lead sat 2h40 inside one az command, found by hand): one STALL wake per stall, keyed on its last change. A
+// builder's open run is left alone: it is busy while in a turn, as builderLook judges it.
+//
+// A role of RemoteThreadsFile runs as a thread on another machine (11-29: the Quotes lead on the Legion sat idle 12:31 to
+// 14:05 and nothing woke Crius: only the Mac's threads were read). Its thread is read there (d.RemoteThread) and judged
+// by the same rules, with no role file: the line names the thread, and removing the line ends the watch. It is never
+// judged as a builder (its processes run on that machine). A machine whose t3 gives no answer is not read again on this
+// run; the Mac and the other machines still are.
+func t3Threads(d Deps, st *state, ss []Session, sesErr error, watch projects, park parked, prompted map[string]bool, mac bool) [][2]string {
+	if d.Thread == nil && mac {
 		return nil
 	}
 	dir := filepath.Join(d.Home, "roles")
-	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
-	if err != nil {
-		return [][2]string{{"t3-failed", "the T3 thread idle check failed to look: " + err.Error()}}
-	}
+	var files []string
 	var out [][2]string
-	crius, err := CriusThread(d.Home)
-	if err != nil {
-		out = append(out, [2]string{"t3-failed", "the T3 thread idle check failed to look: " + err.Error()})
+	var crius string
+	if mac {
+		var err error
+		if files, err = filepath.Glob(filepath.Join(dir, "*.json")); err != nil {
+			return [][2]string{{"t3-failed", "the T3 thread idle check failed to look: " + err.Error()}}
+		}
+		if crius, err = CriusThread(d.Home); err != nil {
+			out = append(out, [2]string{"t3-failed", "the T3 thread idle check failed to look: " + err.Error()})
+		}
 	}
 	var down accountsDown
 	var done map[string]bool // read once a thread is idle
@@ -198,7 +224,9 @@ func t3Idle(d Deps, st *state, ss []Session, sesErr error, watch projects, park 
 	statesRead := false
 	stop := "" // why no more threads are read on this run
 	builders, gone := st.knownBuilders(d.Home)
-	out = append(out, gone...)
+	if mac {
+		out = append(out, gone...)
+	}
 	seen := map[string]bool{} // the builders found
 	child := func(id string) (T3Thread, error) {
 		if stop != "" {
@@ -207,6 +235,150 @@ func t3Idle(d Deps, st *state, ss []Session, sesErr error, watch projects, park 
 		c, err := d.Thread(id)
 		stop = t3Stop(err)
 		return c, err
+	}
+	// judge says what th, the thread id of project:role, needs. host is the machine it runs on ("" the Mac) and read reads
+	// another thread there; r is the role's file (none for a thread on another machine: Config names the machine);
+	// builder: judged by what runs (readBuilders); unparked and w as parkedOnBus and waitOnBus gave them.
+	judge := func(project, role, id, host string, read func(string) (T3Thread, error), r sessionstate.State, builder bool,
+		unparked time.Time, w waitState, th T3Thread) {
+		who := project + ":" + role
+		place := id
+		if host != "" {
+			place = id + " on " + host
+		}
+		name := fmt.Sprintf("%s · %s (T3 thread %s)", project, role, place)
+		failed := func(why string) {
+			out = append(out, [2]string{"t3-failed:" + who, fmt.Sprintf("the T3 thread idle check failed to look at %s · %s: %s", project, role, why)})
+		}
+		if th.Settled || finishedChild(th) && !builder {
+			return
+		}
+		if (th.Status == "running" || th.Active) && th.Pending == 0 {
+			// keyed on the last change: once per stall; a permission prompt is stuckPrompts' to say; a builder in a turn is
+			// busy (builderLook: it is judged by what runs once its run ends)
+			if d.Now.Sub(th.Updated) <= t3StallAfter || prompted[id] || builder {
+				return
+			}
+			moved, why := th.Updated, "a long foreground command looks the same"
+			if th.WaitsOnThread { // it waits on a child thread: the child's own steps are its progress
+				why = "it is blocked on a wait for another thread"
+				for _, t := range th.Tasks {
+					if t.Child == "" {
+						continue
+					}
+					if c, err := read(t.Child); err == nil && c.Updated.After(moved) {
+						moved = c.Updated // a child that cannot be read moves nothing: the stall is said with the wait named
+					}
+				}
+			}
+			if quiet := d.Now.Sub(moved); quiet > t3StallAfter {
+				out = append(out, [2]string{"t3idle:" + who + ":" + id + ":run:" + moved.UTC().Format(time.RFC3339Nano),
+					fmt.Sprintf("STALL %s thread %s: run open, no change for %d min (%s). %s", who, place, int(quiet.Minutes()), why, t3Reply(th))})
+			}
+			return
+		}
+		if th.Pending > 0 && prompted[id] {
+			return
+		}
+		if billingStop(th.LastReply) { // the account's failure, not the thread's: one line per account below
+			down.add(r.Config, name, th)
+			return
+		}
+		if builder && th.Pending == 0 {
+			if notStarted[th.Status] { // an open run has no idle stretch yet
+				if n := d.Now.Sub(th.Updated); n > t3UnknownAfter {
+					out = append(out, [2]string{"t3idle:" + who + ":" + id + ":" + th.Status + ":" + th.Run, fmt.Sprintf(
+						"%s has a run %s for %d min that has not started. %s", name, th.Status, int(n.Minutes()), t3Reply(th))})
+				}
+				return
+			}
+			sp, key := st.builderSpell(strings.ToLower(who), id, th, unparked)
+			idle := d.Now.Sub(sp.Since)
+			if idle <= t3IdleAfter {
+				return
+			}
+			look := builderLook{sesErr: sesErr, procs: readProcs, thread: child, now: d.Now, jobs: sp.Jobs,
+				pids: func(id string) map[int]bool { return threadPids(ss, states, d.Home, id, r) }}
+			v, what := look.verdict(id, th, 0)
+			if says := builderSays(name, th, idle, v, what, t3Reply(th)); says != "" {
+				out = append(out, [2]string{key, says})
+			}
+			return
+		}
+		from := th.Updated
+		for _, t := range []time.Time{unparked, w.from} { // a line that unparked it or ended its WAIT starts the spell afresh
+			if t.After(from) {
+				from = t
+			}
+		}
+		if d.Now.Sub(from) <= t3IdleAfter {
+			return
+		}
+		if done == nil {
+			done, _, _, _, _ = finishedLeads(d.Home) // with no projects.toml no lead is known to be finished: it is checked
+		}
+		if done[strings.ToLower(who)] {
+			return
+		}
+		tail := t3Reply(th)
+		key := "t3idle:" + who + ":" + id + ":" + from.UTC().Format(time.RFC3339Nano)
+		idle := int(d.Now.Sub(from).Minutes())
+		switch mark := statusMark(th.LastReply); {
+		case th.Pending > 0:
+			out = append(out, [2]string{key, fmt.Sprintf("%s waits on %d open request(s), an approval or a question, idle %d min. %s", name, th.Pending, idle, tail)})
+		case th.Unanswered:
+			out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min: not running, and a message to it after its last reply has no answer. %s", name, idle, tail)})
+		case mark == "❓":
+		case mark == "⏳":
+			last, _, err := lastFrom(d.Home, who, "", d.Now)
+			if err != nil {
+				failed("its bus: " + err.Error())
+				return
+			}
+			moved := from
+			if last.After(moved) {
+				moved = last
+			}
+			quiet := d.Now.Sub(moved)
+			if quiet <= t3WaitAfter {
+				return
+			}
+			// 11-20: axi qa and qa-2 woke Crius 4 times as "job may be gone" while T3 ran their job. A task T3 still lists after
+			// its process died (a T3 restart) moves the alert from 45 min to t3WaitingFor, which names it.
+			if len(th.Background) > 0 {
+				if quiet > t3WaitingFor {
+					out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min after a ⏳ reply, WAITING ON its own T3 background job(s) %s, "+
+						"and no bus line from it for %d min: over %d h, so check that the job still moves. %s",
+						name, idle, strings.Join(th.Background, ", "), int(quiet.Minutes()), int(t3WaitingFor.Hours()), tail)})
+				}
+				return
+			}
+			var h waitHold
+			why := "it runs on " + host + ", whose processes the Mac does not read"
+			if host == "" {
+				h, why, _ = waitingOn(d, readProcs, ss, sesErr, states, who, r.SessionID, th.LastReply, from)
+			}
+			switch {
+			case why == "" && h.purpose != "": // idle on purpose: said once per thread and purpose (Typed keeps it window+resend), not per spell
+				out = append(out, [2]string{"t3idle:" + who + ":" + id + ":on-purpose:" + h.purpose, fmt.Sprintf(
+					"%s is IDLE, waiting on purpose: %q, with its bus waiter %s live; idle %d min after a ⏳ reply, no bus line from it for %d min. %s",
+					name, h.purpose, h.waiter, idle, int(quiet.Minutes()), tail)})
+			case why == "" && quiet <= t3WaitingFor: // waiting on an item in flight or its bus, its waiter armed: not idle yet
+			case why == "" && h.item == "":
+				out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min after a ⏳ reply, WAITING ON ITS BUS (%s) with its bus waiter %s live, "+
+					"and no bus line from it for %d min: over %d h, so check that its waiter still wakes it. %s",
+					name, idle, h.onBusText(), h.waiter, int(quiet.Minutes()), int(t3WaitingFor.Hours()), tail)})
+			case why == "":
+				out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min after a ⏳ reply, WAITING ON %s (%s) with its bus waiter %s live, "+
+					"and no bus line from it for %d min: over %d h, so check that %s still moves. %s",
+					name, idle, h.item, h.by, h.waiter, int(quiet.Minutes()), int(t3WaitingFor.Hours()), h.item, tail)})
+			default:
+				out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min after a ⏳ reply, with no bus line from it for %d min: its job may be gone. Not held as waiting: %s. %s",
+					name, idle, int(quiet.Minutes()), why, tail)})
+			}
+		default:
+			out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min: not running, and its last reply ends on %s, not ⏳ or ❓. %s", name, idle, markName(mark), tail)})
+		}
 	}
 	for _, f := range files {
 		project, role, _ := strings.Cut(strings.TrimSuffix(filepath.Base(f), ".json"), ".")
@@ -269,112 +441,199 @@ func t3Idle(d Deps, st *state, ss []Session, sesErr error, watch projects, park 
 			}
 			continue
 		}
-		if th.Settled || finishedChild(th) && !builder {
-			continue
-		}
-		name := fmt.Sprintf("%s · %s (T3 thread %s)", project, role, id)
-		if (th.Status == "running" || th.Active) && th.Pending == 0 || th.Pending > 0 && prompted[id] {
-			continue
-		}
-		if billingStop(th.LastReply) { // the account's failure, not the thread's: one line per account below
-			down.add(r.Config, name, th)
-			continue
-		}
-		if builder && th.Pending == 0 {
-			if notStarted[th.Status] { // an open run has no idle stretch yet
-				if n := d.Now.Sub(th.Updated); n > t3UnknownAfter {
-					out = append(out, [2]string{"t3idle:" + who + ":" + id + ":" + th.Status + ":" + th.Run, fmt.Sprintf(
-						"%s has a run %s for %d min that has not started. %s", name, th.Status, int(n.Minutes()), t3Reply(th))})
-				}
-				continue
-			}
-			sp, key := st.builderSpell(strings.ToLower(who), id, th, unparked)
-			idle := d.Now.Sub(sp.Since)
-			if idle <= t3IdleAfter {
-				continue
-			}
-			look := builderLook{sesErr: sesErr, procs: readProcs, thread: child, now: d.Now, jobs: sp.Jobs,
-				pids: func(id string) map[int]bool { return threadPids(ss, states, d.Home, id, r) }}
-			v, what := look.verdict(id, th, 0)
-			if says := builderSays(name, th, idle, v, what, t3Reply(th)); says != "" {
-				out = append(out, [2]string{key, says})
-			}
-			continue
-		}
-		from := th.Updated
-		for _, t := range []time.Time{unparked, w.from} { // a line that unparked it or ended its WAIT starts the spell afresh
-			if t.After(from) {
-				from = t
-			}
-		}
-		if d.Now.Sub(from) <= t3IdleAfter {
-			continue
-		}
-		if done == nil {
-			done, _, _, _, _ = finishedLeads(d.Home) // with no projects.toml no lead is known to be finished: it is checked
-		}
-		if done[strings.ToLower(who)] {
-			continue
-		}
-		tail := t3Reply(th)
-		key := "t3idle:" + who + ":" + id + ":" + from.UTC().Format(time.RFC3339Nano)
-		idle := int(d.Now.Sub(from).Minutes())
-		switch mark := statusMark(th.LastReply); {
-		case th.Pending > 0:
-			out = append(out, [2]string{key, fmt.Sprintf("%s waits on %d open request(s), an approval or a question, idle %d min. %s", name, th.Pending, idle, tail)})
-		case th.Unanswered:
-			out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min: not running, and a message to it after its last reply has no answer. %s", name, idle, tail)})
-		case mark == "❓":
-		case mark == "⏳":
-			last, _, err := lastFrom(d.Home, who, "", d.Now)
-			if err != nil {
-				failed("its bus: " + err.Error())
-				continue
-			}
-			moved := from
-			if last.After(moved) {
-				moved = last
-			}
-			quiet := d.Now.Sub(moved)
-			if quiet <= t3WaitAfter {
-				continue
-			}
-			// 11-20: axi qa and qa-2 woke Crius 4 times as "job may be gone" while T3 ran their job. A task T3 still lists after
-			// its process died (a T3 restart) moves the alert from 45 min to t3WaitingFor, which names it.
-			if len(th.Background) > 0 {
-				if quiet > t3WaitingFor {
-					out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min after a ⏳ reply, WAITING ON its own T3 background job(s) %s, "+
-						"and no bus line from it for %d min: over %d h, so check that the job still moves. %s",
-						name, idle, strings.Join(th.Background, ", "), int(quiet.Minutes()), int(t3WaitingFor.Hours()), tail)})
-				}
-				continue
-			}
-			h, why, _ := waitingOn(d, readProcs, ss, sesErr, states, who, r.SessionID, th.LastReply, from)
-			switch {
-			case why == "" && h.purpose != "": // idle on purpose: said once per thread and purpose (Typed keeps it window+resend), not per spell
-				out = append(out, [2]string{"t3idle:" + who + ":" + id + ":on-purpose:" + h.purpose, fmt.Sprintf(
-					"%s is IDLE, waiting on purpose: %q, with its bus waiter %s live; idle %d min after a ⏳ reply, no bus line from it for %d min. %s",
-					name, h.purpose, h.waiter, idle, int(quiet.Minutes()), tail)})
-			case why == "" && quiet <= t3WaitingFor: // waiting on an item in flight or its bus, its waiter armed: not idle yet
-			case why == "" && h.item == "":
-				out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min after a ⏳ reply, WAITING ON ITS BUS (%s) with its bus waiter %s live, "+
-					"and no bus line from it for %d min: over %d h, so check that its waiter still wakes it. %s",
-					name, idle, h.onBusText(), h.waiter, int(quiet.Minutes()), int(t3WaitingFor.Hours()), tail)})
-			case why == "":
-				out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min after a ⏳ reply, WAITING ON %s (%s) with its bus waiter %s live, "+
-					"and no bus line from it for %d min: over %d h, so check that %s still moves. %s",
-					name, idle, h.item, h.by, h.waiter, int(quiet.Minutes()), int(t3WaitingFor.Hours()), h.item, tail)})
-			default:
-				out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min after a ⏳ reply, with no bus line from it for %d min: its job may be gone. Not held as waiting: %s. %s",
-					name, idle, int(quiet.Minutes()), why, tail)})
-			}
-		default:
-			out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min: not running, and its last reply ends on %s, not ⏳ or ❓. %s", name, idle, markName(mark), tail)})
-		}
+		judge(project, role, id, "", child, r, builder, unparked, w, th)
 	}
-	out = append(out, down.alerts(d.Home)...)
+	rem := t3Remote(d, watch, park, seen, judge) // its own call first: judge adds to out as it goes
+	out = append(append(out, rem...), down.alerts(d.Home)...)
+	if !mac { // the Mac's builders were not looked for
+		return out
+	}
 	return append(out, missingBuilders(builders, seen, watch, park)...)
 }
+
+// t3Remote reads each role of RemoteThreadsFile whose team is watched and not parked on its machine and hands it to
+// judge, as t3Threads does a role on the Mac; seen gets each role looked at. A line it cannot use, and a read that
+// failed, are loud (said on the second run in a row, as every t3-failed look: lookMisses).
+func t3Remote(d Deps, watch projects, park parked, seen map[string]bool,
+	judge func(project, role, id, host string, read func(string) (T3Thread, error), r sessionstate.State, builder bool,
+		unparked time.Time, w waitState, th T3Thread)) [][2]string {
+	var out [][2]string
+	remote, bad, err := remoteThreads(d.Home)
+	if err != nil {
+		out = append(out, [2]string{"t3-failed:remote", "the T3 thread idle check failed to look at the threads on other machines: " + err.Error()})
+	}
+	for _, b := range bad {
+		out = append(out, [2]string{"t3-failed:remote:" + b, "the T3 thread idle check failed to look at " + b})
+	}
+	hung := map[string]string{} // machine -> why its threads are not read again on this run
+	for _, x := range remote {
+		who := x.project + ":" + x.role
+		if !watch.has(x.project) || park.has(who, x.project) {
+			continue
+		}
+		seen[strings.ToLower(who)] = true
+		place := x.id + " on " + x.host
+		failed := func(why string) {
+			out = append(out, [2]string{"t3-failed:" + who, fmt.Sprintf("the T3 thread idle check failed to look at %s · %s: %s", x.project, x.role, why)})
+		}
+		if d.RemoteThread == nil {
+			failed("this run cannot read threads on other machines")
+			continue
+		}
+		p, unparked, err := parkedOnBus(d.Home, who, d.Now)
+		if err != nil {
+			failed("its bus: " + err.Error())
+			continue
+		} else if p {
+			continue
+		}
+		w, err := waitOnBus(d.Home, who, d.Now)
+		if err != nil {
+			failed("its bus: " + err.Error())
+			continue
+		} else if w.silent {
+			continue
+		}
+		read := func(id string) (T3Thread, error) {
+			if why := hung[x.host]; why != "" {
+				return T3Thread{}, errors.New(why)
+			}
+			th, err := d.RemoteThread(x.host, id)
+			if errors.Is(err, ErrT3NoAnswer) {
+				hung[x.host] = "not read: t3 on " + x.host + " gave no answer for an earlier thread there on this run"
+			}
+			return th, err
+		}
+		th, err := read(x.id)
+		if err != nil {
+			failed(fmt.Sprintf("thread %s: %v (if the role ended on purpose: remove its line from %s)", place, err, RemoteThreadsFile(d.Home)))
+			continue
+		}
+		// no role file: the machine stands in for its config folder, so a billing failure there is one ACCOUNT-DOWN line
+		judge(x.project, x.role, x.id, x.host, read, sessionstate.State{Config: x.host}, false, unparked, w, th)
+	}
+	return out
+}
+
+// T3RemoteDry runs the check of the threads on other machines once and sends and keeps nothing: for each line of
+// RemoteThreadsFile, what that machine's t3 said of its thread, why it was not read, or that the role was left out (its
+// team not watched, parked, or on a WAIT), then each line the check raises now (Run says each once per spell, and a
+// failed look only on its second run in a row; this shows it every time). failed: a line or a read failed, so the check
+// did not look at everything.
+func T3RemoteDry(d Deps) (lines []string, failed bool) {
+	watch, wa := watched(d.Home)
+	park, pa := readParked(d.Home)
+	read, seen := d.RemoteThread, map[string]bool{}
+	if read != nil {
+		d.RemoteThread = func(host, id string) (T3Thread, error) {
+			seen[host+" "+id] = true
+			th, err := read(host, id)
+			if err != nil {
+				lines = append(lines, fmt.Sprintf("%s on %s: not read: %v", id, host, err))
+				return th, err
+			}
+			run := "no open run"
+			if th.Active {
+				run = "run open"
+			}
+			lines = append(lines, fmt.Sprintf("%s on %s: status %s, %s, %d open request(s), %d background job(s), last change %s (%d min ago). %s",
+				id, host, th.Status, run, th.Pending, len(th.Background), th.Updated.Local().Format("2006-01-02 15:04"),
+				int(d.Now.Sub(th.Updated).Minutes()), t3Reply(th)))
+			return th, nil
+		}
+	}
+	out := t3Threads(d, &state{}, nil, nil, watch, park, nil, false)
+	out = append(append(out, wa...), pa...)
+	roles, bad, err := remoteThreads(d.Home) // a failure here is in out already
+	for _, r := range roles {
+		if !seen[r.host+" "+r.id] {
+			lines = append(lines, fmt.Sprintf("%s:%s %s on %s: not read (team not watched, parked, on a WAIT, or its machine hung)", r.project, r.role, r.id, r.host))
+		}
+	}
+	if len(roles) == 0 && len(bad) == 0 && err == nil {
+		lines = append(lines, "no thread on another machine is named in "+RemoteThreadsFile(d.Home))
+	}
+	for _, a := range out {
+		lines = append(lines, "would say: "+a[1])
+		failed = failed || strings.HasPrefix(a[0], "t3-failed")
+	}
+	if len(out) == 0 {
+		lines = append(lines, "would say: nothing")
+	}
+	return lines, failed
+}
+
+// RemoteThreadsFile is the file, under the Crius home, that names each role that runs as a T3 Code thread on another
+// machine: one line per role, "<project:role> <machine> <thread id>", the machine a host of Remotes; "#" starts a
+// comment. t3Idle reads each such thread there. Remove a role's line when it ends.
+func RemoteThreadsFile(home string) string { return filepath.Join(home, "state", "t3-remote-threads") }
+
+// remoteRole is one line of RemoteThreadsFile: a role whose thread runs on another machine.
+type remoteRole struct{ project, role, host, id string }
+
+// threadID is a T3 Code thread id that goes into a remote shell line as it is (mcp:0ea2a85e-…).
+var threadID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:._-]*$`)
+
+// roleName is a project or role name: it names bus and role files, so it holds no "/" and starts with no ".".
+var roleName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// remoteThreads reads RemoteThreadsFile: none with no error when there is no such file. Each line it cannot use (not
+// three words, no project:role, a role named twice, a machine not in Remotes, or an id a shell could misread) is named
+// in bad, with its number and text, and the other lines are still used.
+func remoteThreads(home string) (roles []remoteRole, bad []string, err error) {
+	path := RemoteThreadsFile(home)
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	seen := map[string]bool{} // project:role named so far
+	for i, line := range strings.Split(string(b), "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		why := ""
+		project, role, _ := strings.Cut(f[0], ":")
+		switch {
+		case len(f) != 3:
+			why = "want <project:role> <machine> <thread id>"
+		case !roleName.MatchString(project) || !roleName.MatchString(role):
+			why = "no project:role (letters, digits, . _ -)"
+		case seen[strings.ToLower(f[0])]:
+			why = f[0] + " is named on an earlier line too"
+		case Remotes[f[1]] == remote{}:
+			why = fmt.Sprintf("machine %q is not one of the machines the watch reaches", f[1])
+		case !threadID.MatchString(f[2]):
+			why = fmt.Sprintf("thread id %q has a character a shell could misread", f[2])
+		}
+		if why != "" {
+			bad = append(bad, fmt.Sprintf("line %d of %s (%q): %s", i+1, path, strings.TrimSpace(line), why))
+			continue
+		}
+		seen[strings.ToLower(f[0])] = true
+		roles = append(roles, remoteRole{project, role, f[1], f[2]})
+	}
+	return roles, bad, nil
+}
+
+// T3Remote is the shell line that prints `t3 thread show --json` of thread id on a remote machine. It runs the t3 of the
+// machine's one running `t3 serve`, with that server's own --base-dir: the server is the source of truth, and a t3 run
+// with another data folder finds no server (the Legion's serves /home/crius/t3/home, not ~/.t3). No server, or two, exits
+// 69 and says so. id is checked by threadID first.
+func T3Remote(id string) string {
+	return `l=$(ps -o args= -u "$(id -u)" | awk '$2=="serve" && $1 ~ /(^|\/)t3$/'); n=$(printf '%s\n' "$l" | grep -c .); ` +
+		`[ "$n" = 1 ] || { echo "want one running t3 serve here, found $n" >&2; exit 69; }; ` +
+		`set -- $l; b=$1; d=; while [ $# -gt 0 ]; do case $1 in --base-dir) d=$2;; --base-dir=*) d=${1#*=};; esac; shift; done; ` +
+		`"$b" thread show ${d:+--base-dir "$d"} --json --messages ` + T3Messages + ` ` + id
+}
+
+// T3Messages is how many of a thread's latest messages are read to find its last reply: a reply comes as several
+// assistant messages, and a message sent to the thread may follow it.
+const T3Messages = "10"
 
 // billingRe is the reply of a thread whose account cannot run: its subscription is unpaid (11-25: max3, payment past due).
 var billingRe = regexp.MustCompile(`(?i)payment (is )?past due|can.?t use your Claude subscription`)

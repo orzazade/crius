@@ -7,6 +7,7 @@
 // every 5 min run also watches. Every 5 min run also restarts a session stopped by a provider error (wakewatch.ProviderErrors)
 // and, in the same look at each remote tmux tab, wakes Crius for a prompt open there 10 min;
 // "crius-wakewatch provider-errors [-fixtures DIR]" runs that sweep dry and prints what it saw and would do.
+// "crius-wakewatch t3-remote" runs the check of the T3 threads on other machines dry and prints what it read and would say.
 package main
 
 import (
@@ -140,8 +141,17 @@ func main() {
 			return sessionstate.List(filepath.Join(store.Home(), "sessions"))
 		}, Procs: procs, Thread: thread}, os.Stdout, os.Args[2:]))
 	}
+	if len(os.Args) == 2 && os.Args[1] == "t3-remote" {
+		// the T3 thread check of the threads on other machines (wakewatch.RemoteThreadsFile), dry: what it read and would say
+		lines, failed := wakewatch.T3RemoteDry(wakewatch.Deps{Home: store.Home(), Now: time.Now(), RemoteThread: remoteThread})
+		fmt.Println(strings.Join(lines, "\n"))
+		if failed {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 {
-		fmt.Fprintln(os.Stderr, "usage: crius-wakewatch [after-boot | clicks | flagged <surface> | gone <surface> | signin | provider-errors [-fixtures DIR] | restart <project:role> [brief… | --from-ready [--dry-run]] | waiting [project:role…]]")
+		fmt.Fprintln(os.Stderr, "usage: crius-wakewatch [after-boot | clicks | flagged <surface> | gone <surface> | signin | provider-errors [-fixtures DIR] | restart <project:role> [brief… | --from-ready [--dry-run]] | waiting [project:role…] | t3-remote]")
 		os.Exit(2)
 	}
 	// Messages held on an earlier run go first, so a new alert never jumps ahead of an older one.
@@ -159,7 +169,7 @@ func main() {
 			return sessionstate.List(filepath.Join(store.Home(), "sessions"))
 		}, Restore: restore, Waiters: waiters, Typed: outbox.Typed, Procs: procs,
 		SendTab: func(title, text string) error { return outbox.Send(store.Home(), title, text) }, Boot: bootTime, Claudes: claudes,
-		Thread: thread, Signin: signinStatus, Login: loginOf, Spool: spool})
+		Thread: thread, RemoteThread: remoteThread, Signin: signinStatus, Login: loginOf, Spool: spool})
 	// the provider-error sweep runs every 5 min with the rest (night 11-16: it was a Crius model turn on a cron)
 	if _, perr := wakewatch.ProviderErrors(providerDeps(time.Now())); perr != nil {
 		err = errors.Join(err, fmt.Errorf("provider-error sweep: %w", perr))
@@ -675,6 +685,9 @@ func onHost(host, command string) ([]byte, error) {
 	return output(ctx, cmd)
 }
 
+// errNoAnswer marks a command output gave up on: it ran past its time.
+var errNoAnswer = errors.New("no answer")
+
 // output runs cmd and gives its stdout; a failure names the last line of its stderr.
 func output(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	cmd.WaitDelay = time.Second
@@ -682,7 +695,7 @@ func output(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if ctx.Err() != nil {
-		return nil, fmt.Errorf("no answer in %v", signinWait)
+		return nil, fmt.Errorf("%w in %v", errNoAnswer, signinWait)
 	}
 	if err != nil {
 		lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")

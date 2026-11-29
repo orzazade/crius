@@ -63,8 +63,12 @@ func TestThreadReadsStatusUpdateAndLastReply(t *testing.T) {
 		t.Fatalf("t3 calls %q", b)
 	}
 	put(t, dir, "out", strings.Replace(showJSON, `"activeRunId":null`, `"activeRunId":"run:7"`, 1))
-	if th, err := thread("x"); err != nil || !th.Active {
+	if th, err := thread("x"); err != nil || !th.Active || th.WaitsOnThread {
 		t.Fatalf("an open run: %+v %v", th, err)
+	}
+	put(t, dir, "out", strings.Replace(showJSON, `"activeRunId":null`, `"activeRunId":"run:7","blockedOnThreadWait":true`, 1))
+	if th, err := thread("x"); err != nil || !th.Active || !th.WaitsOnThread {
+		t.Fatalf("an open run blocked on a thread wait: %+v %v", th, err)
 	}
 	put(t, dir, "out", strings.Replace(strings.Replace(showJSON, `"pendingRequestCount":0`, `"pendingRequestCount":2`, 1),
 		`,
