@@ -63,3 +63,62 @@ func TestARunSaysWhatItFreedAndAFailureAlertsCrius(t *testing.T) {
 		t.Fatalf("bus %q %v", bus, err)
 	}
 }
+
+// The daily run sweeps idle session scratchpads and names the ones it held; an lsof that fails removes nothing and
+// alerts Crius.
+func TestScratchSweepSaysWhatItRemovedAndHeld(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "bus"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(home, "claude-501")
+	clone(t, root, "-p/old", 5*24*time.Hour)
+	clone(t, root, "-p/busy", 5*24*time.Hour)
+	lsof := func() ([]byte, error) { return []byte("p9\nfcwd\nn" + filepath.Join(root, "-p", "busy") + "\n"), nil }
+	var out bytes.Buffer
+	if rc := runScratch(home, root, now, func() ([]byte, error) { return nil, errors.New("exit status 1") }, false, &out); rc != 1 ||
+		!strings.Contains(out.String(), "crius-tidy: lsof: exit status 1") {
+		t.Fatalf("rc %d: %s", rc, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "-p", "old")); err != nil {
+		t.Fatal("removed with no lsof:", err)
+	}
+	out.Reset()
+	if rc := runScratch(home, root, now, lsof, false, &out); rc != 0 ||
+		!strings.Contains(out.String(), "scratchpads: removed 1, held 1, kept 0 in use") ||
+		!strings.Contains(out.String(), "held "+filepath.Join(root, "-p", "busy")+": a process works in it") {
+		t.Fatalf("rc %d: %s", rc, out.String())
+	}
+	bus, err := os.ReadFile(filepath.Join(home, "bus", "crius.log"))
+	if err != nil || !strings.Contains(string(bus), "crius-tidy: the scratchpad cleanup failed: lsof: exit status 1") {
+		t.Fatalf("bus %q %v", bus, err)
+	}
+}
+
+// -history appends a header once, then one line per run whose growth column compares with the run before.
+func TestHistoryAppendsALinePerRun(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "state", "crius"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a := filepath.Join(home, "a")
+	if err := os.MkdirAll(a, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if rc := history(home, []string{a}, now, &out); rc != 0 {
+		t.Fatalf("rc %d %s", rc, out.String())
+	}
+	if err := os.WriteFile(filepath.Join(a, "f"), make([]byte, 300_000_000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rc := history(home, []string{a}, now.Add(time.Hour), &out); rc != 0 {
+		t.Fatalf("rc %d %s", rc, out.String())
+	}
+	b, err := os.ReadFile(filepath.Join(home, "state", "crius", "disk-history.tsv"))
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if err != nil || len(lines) != 3 || !strings.HasPrefix(lines[0], "time\tfree_gb\t") ||
+		!strings.HasSuffix(lines[1], " "+a+" (new)") || !strings.HasSuffix(lines[2], "0.3 "+a+" (+0.3)") {
+		t.Fatalf("%q %v", b, err)
+	}
+}
