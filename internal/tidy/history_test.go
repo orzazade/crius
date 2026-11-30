@@ -2,6 +2,7 @@ package tidy
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -50,5 +51,33 @@ func TestSizesCountsBlocksAndUnreadFolders(t *testing.T) {
 	}
 	if _, ok := got[filepath.Join(root, "missing")]; ok {
 		t.Fatal("a missing folder has a size")
+	}
+}
+
+// 11-30: the first history line showed Library/Developer/CoreDevice at 31.8 GB; it holds under 1 GB, the rest was
+// device images Xcode mounts below it. Like du -x, Sizes counts only the folder's own volume.
+func TestSizesStaysOnTheFolderVolume(t *testing.T) {
+	if _, err := exec.LookPath("hdiutil"); err != nil {
+		t.Skip("no hdiutil")
+	}
+	root := t.TempDir()
+	img := filepath.Join(root, "x.dmg")
+	if out, err := exec.Command("hdiutil", "create", "-quiet", "-size", "20m", "-fs", "HFS+", "-volname", "t", img).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	mnt := filepath.Join(root, "a", "mnt")
+	if err := os.MkdirAll(mnt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", mnt, img).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	t.Cleanup(func() { exec.Command("hdiutil", "detach", "-quiet", "-force", mnt).Run() })
+	if err := os.WriteFile(filepath.Join(mnt, "big"), make([]byte, 10_000_000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := Sizes([]string{filepath.Join(root, "a")})
+	if n := got[filepath.Join(root, "a")]; n > 1_000_000 {
+		t.Fatalf("counted the mounted volume: %d bytes", n)
 	}
 }

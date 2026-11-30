@@ -15,6 +15,8 @@ import (
 // Sizes gives the bytes each folder's files take on the disk (blocks, as du counts them; APFS clones and hard links
 // are counted in each place, so compare a folder with its own past, not with df). A folder that does not exist has no
 // size. unread counts the folders inside that could not be read, so a partial count is never shown as a full one.
+// Like du -x it stays on the folder's own volume: a mounted image below it (Xcode mounts device images under
+// Library/Developer/CoreDevice) is not on this disk (11-30: it showed 31.8 GB for a folder that holds under 1 GB).
 func Sizes(paths []string) (map[string]int64, int) {
 	sizes := map[string]int64{}
 	unread := 0
@@ -23,6 +25,7 @@ func Sizes(paths []string) (map[string]int64, int) {
 			continue
 		}
 		var n int64
+		var dev int32 = -1
 		filepath.WalkDir(p, func(_ string, d fs.DirEntry, err error) error {
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
@@ -39,6 +42,14 @@ func Sizes(paths []string) (map[string]int64, int) {
 				return nil // gone since the listing
 			}
 			if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+				if dev == -1 {
+					dev = st.Dev
+				} else if st.Dev != dev {
+					if d.IsDir() {
+						return fs.SkipDir
+					}
+					return nil
+				}
 				n += st.Blocks * 512
 			}
 			return nil
