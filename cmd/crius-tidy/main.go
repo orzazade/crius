@@ -85,7 +85,7 @@ func runScratch(home, root string, now time.Time, lsof func() ([]byte, error), d
 	} else if ferr != nil {
 		err = ferr
 	} else {
-		r, err = tidy.Scratchpads(root, now, scratchIdle, tidy.OpenPaths(b), dry)
+		r, err = tidy.Scratchpads(root, now, scratchIdle, tidy.OpenPaths(b), lastTurn(os.Getenv("HOME")), dry)
 	}
 	after, _ := free(root)
 	verb := "removed"
@@ -95,7 +95,7 @@ func runScratch(home, root string, now time.Time, lsof func() ([]byte, error), d
 			fmt.Fprintf(out, "%s scratchpads: would remove %s\n", stamp, d)
 		}
 	}
-	fmt.Fprintf(out, "%s scratchpads: %s %d, held %d, kept %d in use, they held %.1f GB, disk free %+.1f GB\n", stamp,
+	fmt.Fprintf(out, "%s scratchpads: %s %d, held %d, kept %d changed within 72 h, they held %.1f GB, disk free %+.1f GB\n", stamp,
 		verb, len(r.Removed), len(r.Held), r.Kept, float64(r.Bytes)/1e9, float64(after-before)/1e9)
 	for _, h := range r.Held {
 		fmt.Fprintf(out, "%s scratchpads: held %s: %s\n", stamp, h.Path, h.Why)
@@ -108,6 +108,21 @@ func runScratch(home, root string, now time.Time, lsof func() ([]byte, error), d
 		fmt.Fprintf(out, "%s crius-tidy: the ALERT line was not posted: %v\n", stamp, perr)
 	}
 	return 1
+}
+
+// lastTurn finds a session's transcript under each Claude config folder (~/.claude*/projects/<project>/<session>.jsonl)
+// and gives the newest change time. T3 keeps its own threads elsewhere; those sessions rely on the folder's own times.
+func lastTurn(user string) func(project, session string) time.Time {
+	return func(project, session string) time.Time {
+		var newest time.Time
+		m, _ := filepath.Glob(filepath.Join(user, ".claude*", "projects", project, session+".jsonl"))
+		for _, p := range m {
+			if fi, err := os.Stat(p); err == nil && fi.ModTime().After(newest) {
+				newest = fi.ModTime()
+			}
+		}
+		return newest
+	}
 }
 
 // watched lists the folders the hourly history measures: where sessions, tests and teams put things (11-30 survey).

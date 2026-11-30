@@ -72,21 +72,22 @@ func TestScratchSweepSaysWhatItRemovedAndHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := filepath.Join(home, "claude-501")
-	clone(t, root, "-p/old", 5*24*time.Hour)
-	clone(t, root, "-p/busy", 5*24*time.Hour)
-	lsof := func() ([]byte, error) { return []byte("p9\nfcwd\nn" + filepath.Join(root, "-p", "busy") + "\n"), nil }
+	const old, busy = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
+	clone(t, root, "-p/"+old, 5*24*time.Hour)
+	clone(t, root, "-p/"+busy, 5*24*time.Hour)
+	lsof := func() ([]byte, error) { return []byte("p9\nfcwd\nn" + filepath.Join(root, "-p", busy) + "\n"), nil }
 	var out bytes.Buffer
 	if rc := runScratch(home, root, now, func() ([]byte, error) { return nil, errors.New("exit status 1") }, false, &out); rc != 1 ||
 		!strings.Contains(out.String(), "crius-tidy: lsof: exit status 1") {
 		t.Fatalf("rc %d: %s", rc, out.String())
 	}
-	if _, err := os.Stat(filepath.Join(root, "-p", "old")); err != nil {
+	if _, err := os.Stat(filepath.Join(root, "-p", old)); err != nil {
 		t.Fatal("removed with no lsof:", err)
 	}
 	out.Reset()
 	if rc := runScratch(home, root, now, lsof, false, &out); rc != 0 ||
-		!strings.Contains(out.String(), "scratchpads: removed 1, held 1, kept 0 in use") ||
-		!strings.Contains(out.String(), "held "+filepath.Join(root, "-p", "busy")+": a process works in it") {
+		!strings.Contains(out.String(), "scratchpads: removed 1, held 1, kept 0 changed within 72 h") ||
+		!strings.Contains(out.String(), "held "+filepath.Join(root, "-p", busy)+": a process works in it") {
 		t.Fatalf("rc %d: %s", rc, out.String())
 	}
 	bus, err := os.ReadFile(filepath.Join(home, "bus", "crius.log"))

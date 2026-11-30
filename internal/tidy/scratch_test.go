@@ -1,6 +1,7 @@
 package tidy
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +16,7 @@ var scratchNow = time.Date(2026, 11, 30, 4, 30, 0, 0, time.Local)
 // session makes root/<project>/<id>/scratchpad/f (n bytes) and sets every time in it to age ago.
 func session(t *testing.T, root, project, id string, n int, age time.Duration) string {
 	t.Helper()
-	dir := filepath.Join(root, project, id)
+	dir := filepath.Join(root, project, uuid(id))
 	if err := os.MkdirAll(filepath.Join(dir, "scratchpad"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -25,6 +26,17 @@ func session(t *testing.T, root, project, id string, n int, age time.Duration) s
 	age2(t, dir, age)
 	return dir
 }
+
+// uuid turns a test name into a session id, as Claude Code names session folders.
+func uuid(name string) string {
+	var h uint32
+	for _, c := range name {
+		h = h*31 + uint32(c)
+	}
+	return fmt.Sprintf("%08x-0000-4000-8000-000000000000", h)
+}
+
+func noTurn(string, string) time.Time { return time.Time{} }
 
 // age2 sets the times of everything under dir to age ago.
 func age2(t *testing.T, dir string, age time.Duration) {
@@ -130,14 +142,39 @@ func TestScratchpadsRemovesIdleSessionsAndHoldsWork(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dryRun, err := Scratchpads(root, scratchNow, 3*day, []string{busy + "/scratchpad/f", "/elsewhere"}, true)
+	// Review 2 P1: only Claude Code's own folders are swept. A clone an agent made in the root itself, a folder not
+	// named like a session, and a session folder inside a git work tree stay.
+	byHand := filepath.Join(root, "myclone")
+	git(t, root, "clone", "-q", repo, byHand)
+	if err := os.WriteFile(filepath.Join(byHand, "work.go"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	age2(t, byHand, 4*day)
+	notSession := filepath.Join(root, "-proj-g", "notes")
+	if err := os.MkdirAll(notSession, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	age2(t, notSession, 4*day)
+	inTree := filepath.Join(root, "-proj-h")
+	git(t, root, "init", "-q", inTree)
+	treeSession := session(t, root, "-proj-h", "tree", 10, 4*day)
+	// Review 2 P2: a session whose transcript is still written keeps its quiet folder.
+	talking := session(t, root, "-proj-i", "talking", 10, 4*day)
+	turn := func(project, id string) time.Time {
+		if project == "-proj-i" && id == filepath.Base(talking) {
+			return scratchNow.Add(-time.Hour)
+		}
+		return time.Time{}
+	}
+
+	dryRun, err := Scratchpads(root, scratchNow, 3*day, []string{busy + "/scratchpad/f", "/elsewhere"}, turn, true)
 	if err != nil || len(dryRun.Removed) != 3 {
 		t.Fatalf("dry run %+v %v", dryRun, err)
 	}
 	if _, err := os.Stat(old); err != nil {
 		t.Fatal("the dry run removed:", err)
 	}
-	r, err := Scratchpads(root, scratchNow, 3*day, []string{busy + "/scratchpad/f", "/elsewhere"}, false)
+	r, err := Scratchpads(root, scratchNow, 3*day, []string{busy + "/scratchpad/f", "/elsewhere"}, turn, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,20 +189,21 @@ func TestScratchpadsRemovesIdleSessionsAndHoldsWork(t *testing.T) {
 		why[h.Path] = h.Why
 	}
 	for dir, want := range map[string]string{
-		busy:     "a process works in it",
-		dirty:    "uncommitted work in " + filepath.Join(dirty, "scratchpad", "wt"),
-		detached: "commits on no branch in " + filepath.Join(detached, "scratchpad", "wt"),
-		clone:    "commits no remote has in " + filepath.Join(clone, "scratchpad", "c"),
-		wip:      "commits no remote has in " + wc,
-		bare:     "a bare repo in " + filepath.Join(bare, "scratchpad", "origin.git"),
-		hidden:   "uncommitted work in " + hc,
-		owner:    "a worktree of " + oc + " lives outside it",
+		busy:        "a process works in it",
+		dirty:       "uncommitted work in " + filepath.Join(dirty, "scratchpad", "wt"),
+		detached:    "commits on no branch in " + filepath.Join(detached, "scratchpad", "wt"),
+		clone:       "commits no remote has in " + filepath.Join(clone, "scratchpad", "c"),
+		wip:         "commits no remote has in " + wc,
+		bare:        "a bare repo in " + filepath.Join(bare, "scratchpad", "origin.git"),
+		hidden:      "uncommitted work in " + hc,
+		owner:       "a worktree of " + oc + " lives outside it",
+		treeSession: "it is inside the git work tree " + inTree,
 	} {
 		if !strings.HasPrefix(why[dir], want) {
 			t.Errorf("held %s: %q, want %q", dir, why[dir], want)
 		}
 	}
-	if len(r.Held) != 8 || r.Kept != 2 { // kept: fresh, and other (changed by the worktree add)
+	if len(r.Held) != 9 || r.Kept != 3 { // kept: fresh, talking, and other (changed by the worktree add)
 		t.Fatalf("held %+v kept %d", r.Held, r.Kept)
 	}
 	for _, gone := range []string{old, landed, ro} {
@@ -173,7 +211,7 @@ func TestScratchpadsRemovesIdleSessionsAndHoldsWork(t *testing.T) {
 			t.Errorf("%s still there: %v", gone, err)
 		}
 	}
-	for _, kept := range []string{fresh, busy, dirty, detached, clone, wip, bare, hidden, owner, other} {
+	for _, kept := range []string{fresh, busy, dirty, detached, clone, wip, bare, hidden, owner, other, filepath.Join(byHand, "work.go"), filepath.Join(byHand, ".git"), notSession, treeSession, talking} {
 		if _, err := os.Stat(kept); err != nil {
 			t.Errorf("%s gone: %v", kept, err)
 		}
@@ -186,7 +224,7 @@ func TestScratchpadsRemovesIdleSessionsAndHoldsWork(t *testing.T) {
 
 // A scratch root that cannot be read is an error, never "nothing to do".
 func TestScratchpadsMissingRootIsAnError(t *testing.T) {
-	if _, err := Scratchpads(filepath.Join(t.TempDir(), "none"), scratchNow, time.Hour, nil, false); err == nil {
+	if _, err := Scratchpads(filepath.Join(t.TempDir(), "none"), scratchNow, time.Hour, nil, noTurn, false); err == nil {
 		t.Fatal("no error")
 	}
 }

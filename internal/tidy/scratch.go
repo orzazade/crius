@@ -7,9 +7,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
+
+// sessionID is how Claude Code names a session folder; project folders are the project path with / turned to -.
+var sessionID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // Held is a session folder the sweep left although it was idle, and why.
 type Held struct{ Path, Why string }
@@ -31,7 +36,12 @@ type ScratchResult struct {
 // repo in it holds work a removal would lose (see work). Those stay and are named in Held. A clean linked worktree
 // of a repo outside the folder is removed with `git worktree remove`, so that repo forgets it. dry removes nothing and
 // lists what it would remove. A folder it cannot read or remove is an error naming it; the others go on.
-func Scratchpads(root string, now time.Time, idle time.Duration, open []string, dry bool) (ScratchResult, error) {
+//
+// Only Claude Code's own folders are swept: a project folder whose name starts with "-" and a session folder named
+// by a session id. Folders agents made there by hand (a clone in root itself) are never touched (review 2 P1).
+// lastTurn gives the time a session's transcript last changed (zero when none is found): a session still talking
+// keeps its folder even when the folder itself is quiet (review 2 P2).
+func Scratchpads(root string, now time.Time, idle time.Duration, open []string, lastTurn func(project, session string) time.Time, dry bool) (ScratchResult, error) {
 	var r ScratchResult
 	projects, err := os.ReadDir(root)
 	if err != nil {
@@ -39,7 +49,7 @@ func Scratchpads(root string, now time.Time, idle time.Duration, open []string, 
 	}
 	var errs []error
 	for _, p := range projects {
-		if !p.IsDir() {
+		if !p.IsDir() || !strings.HasPrefix(p.Name(), "-") {
 			continue
 		}
 		sessions, err := os.ReadDir(filepath.Join(root, p.Name()))
@@ -48,7 +58,7 @@ func Scratchpads(root string, now time.Time, idle time.Duration, open []string, 
 			continue
 		}
 		for _, s := range sessions {
-			if !s.IsDir() {
+			if !s.IsDir() || !sessionID.MatchString(s.Name()) {
 				continue
 			}
 			dir := filepath.Join(root, p.Name(), s.Name())
@@ -56,13 +66,24 @@ func Scratchpads(root string, now time.Time, idle time.Duration, open []string, 
 				r.Held = append(r.Held, Held{dir, "a process works in it"})
 				continue
 			}
-			newest, repos, err := scan(dir)
+			newest, repos, mount, err := scan(dir)
 			if err != nil {
 				errs = append(errs, err)
 				continue
 			}
-			if now.Sub(newest) <= idle {
+			if t := lastTurn(p.Name(), s.Name()); t.After(newest) {
+				newest = t
+			}
+			if newest.IsZero() || now.Sub(newest) <= idle {
 				r.Kept++
+				continue
+			}
+			if mount != "" {
+				r.Held = append(r.Held, Held{dir, "a mounted volume in " + mount})
+				continue
+			}
+			if top, err := gitOut(dir, "rev-parse", "--show-toplevel"); err == nil && top != "" {
+				r.Held = append(r.Held, Held{dir, "it is inside the git work tree " + top})
 				continue
 			}
 			linked, why := work(dir, repos)
@@ -81,7 +102,15 @@ func Scratchpads(root string, now time.Time, idle time.Duration, open []string, 
 				continue
 			}
 			// Look once more just before removing: a session may have come back during the checks.
-			if again, _, err := scan(dir); err != nil || !again.Equal(newest) {
+			again, _, _, err := scan(dir)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if t := lastTurn(p.Name(), s.Name()); t.After(again) {
+				again = t
+			}
+			if !again.Equal(newest) {
 				r.Kept++
 				continue
 			}
@@ -137,11 +166,14 @@ type repo struct {
 	bare bool
 }
 
-// scan gives the newest change time of anything in dir and the git repos in it. It does not look inside .git:
-// fetches and gc change it without the session's work changing; a repo's own state is judged by work.
-func scan(dir string) (time.Time, []repo, error) {
+// scan gives the newest change time of anything in dir, the git repos in it, and the first folder in it that is on
+// another volume (a mounted disk image: removing would empty it). It does not look inside .git: fetches and gc change
+// it without the session's work changing; a repo's own state is judged by work.
+func scan(dir string) (time.Time, []repo, string, error) {
 	var newest time.Time
 	var repos []repo
+	var mount string
+	var dev int32 = -1
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -165,6 +197,16 @@ func scan(dir string) (time.Time, []repo, error) {
 		if !d.IsDir() {
 			return nil
 		}
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			if dev == -1 {
+				dev = st.Dev
+			} else if st.Dev != dev {
+				if mount == "" {
+					mount = p
+				}
+				return fs.SkipDir
+			}
+		}
 		if _, err := os.Lstat(filepath.Join(p, ".git")); err == nil {
 			repos = append(repos, repo{path: p})
 		} else if isBare(p) {
@@ -173,7 +215,7 @@ func scan(dir string) (time.Time, []repo, error) {
 		}
 		return nil
 	})
-	return newest, repos, err
+	return newest, repos, mount, err
 }
 
 // isBare says whether p has the layout of a bare git repo: a HEAD file and objects and refs folders.
