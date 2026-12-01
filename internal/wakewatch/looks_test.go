@@ -91,6 +91,8 @@ var lookWords = regexp.MustCompile(`(?i)failed to (look|read)|could not (read|lo
 // notLooks are the alert kinds that say what a look found, or that a write failed: said on the run they are raised.
 var notLooks = map[string]string{
 	"bus":               "a bus line that woke nobody",
+	"cmux-back":         "cmux is back, and its INFO or mark could not be written",
+	"cmux-closed":       "cmux is closed, and its ALERT could not be told (a post, a mark, or role files that do not read)",
 	"dead":              "a role with no live Claude",
 	"disk":              "free disk below the line",
 	"folder":            "a session in the wrong folder",
@@ -498,6 +500,8 @@ func TestEveryDirectAlertIsKnown(t *testing.T) {
 		"AfterBoot":      "one-off after a boot or login: there is no next run to wait for",
 		"Clicks":         "a failed run goes through alertOnce",
 		"Prompts":        "a failed run goes through alertOnce",
+		"CmuxGone":       "cmux closed is a state, not a failed look: one ALERT per close, only while a role lives in cmux",
+		"CmuxBack":       "one INFO when a told close ends",
 		"rearm":          "types a waiter re-arm line into a team's tab: an order, not an alert",
 		"postLine":       "posts a re-arm or rig line on a team's bus: an order, not an alert",
 		"tellLeads":      "tells a team's leads that a role died: a finding",

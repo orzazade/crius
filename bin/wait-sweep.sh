@@ -17,7 +17,7 @@
 # Each cmux call is capped at 2s and, when it times out, tried once more with 5s.
 # Tests: bin/test/wait-sweep/test-wait-sweep.sh (run by launchd/launchd_test.go); ~/.claude/hooks/tests/test-wait-bus-grammar.sh.
 # Installed by bin/crius-install-launchd to ~/.crius/bin/wait-sweep.sh (job space.scifilab.crius.wait-sweep); ~/.claude/hooks/wait-sweep.sh links there.
-# CRIUS_WAITS_LOG / CRIUS_SWEEP_STATE override the paths for tests only.
+# CRIUS_WAITS_LOG / CRIUS_SWEEP_STATE / CRIUS_WAKEWATCH override the paths for tests only.
 set -u
 log=${CRIUS_WAITS_LOG:-$HOME/.crius/bus/waits.log}
 state=${CRIUS_SWEEP_STATE:-$HOME/.crius/state/wait-sweep.seen}
@@ -88,7 +88,14 @@ cmux_call() {
 cmux_call "cmux tree" tree --all; tree=$out
 if [ $rc -ne 0 ]; then
   cat "$old" >> "$next"
-  emit - error sweep_error - "$why"
+  # cmux closed ("No live cmux socket found") is a state, not an error: crius-wakewatch cmux-closed tells Crius once
+  # per close when a role lives in cmux (internal/wakewatch/cmuxclosed.go). If it cannot tell, the line goes as before.
+  case $out in
+    *"No live cmux socket found"*)
+      ww_err=$("${CRIUS_WAKEWATCH:-$HOME/.crius/bin/crius-wakewatch}" cmux-closed 2>&1); ww_rc=$?
+      [ $ww_rc = 0 ] || emit - error sweep_error - "$why; crius-wakewatch cmux-closed failed (rc=$ww_rc): $(printf '%s' "$ww_err" | head -1)" ;;
+    *) emit - error sweep_error - "$why" ;;
+  esac
 else
   surfaces=$(printf '%s\n' "$tree" | sed -nE 's/.* surface (surface:[0-9]+) \[terminal\] "(.*)"( \[| ◀| tty=|$).*/\1	\2/p')
   [ -n "$surfaces" ] || { cat "$old" >> "$next"; emit - error sweep_error - "no terminal surfaces parsed from cmux tree (format changed?): $(printf '%s' "$tree" | head -1)"; }

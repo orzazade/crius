@@ -99,8 +99,14 @@ func prompts(d PromptDeps) error {
 		st.Tabs = map[string]openPrompt{}
 	}
 	screens, err := d.Screens()
+	if CmuxClosed(err) {
+		return CmuxGone(d.Home, d.Now) // cmux closed is a state, not a failed look (cmuxclosed.go)
+	}
 	if err != nil {
 		return failedLook(err) // a cmux read that may work next minute (looks.go)
+	}
+	if err := CmuxBack(d.Home, d.Now); err != nil {
+		return err
 	}
 	// projects.toml unread: no session is known to be Crius's, so every Azure DevOps ask is the owner's (Clicks says why)
 	crius, _ := criusRuns(d.Home)

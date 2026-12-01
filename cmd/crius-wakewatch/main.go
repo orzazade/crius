@@ -63,6 +63,14 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "cmux-closed" {
+		// wait-sweep.sh found cmux closed: tell Crius once per close when a role lives in cmux, else nothing (wakewatch.CmuxGone)
+		if err := wakewatch.CmuxGone(store.Home(), time.Now()); err != nil {
+			fmt.Fprintln(os.Stderr, "crius-wakewatch cmux-closed:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "flagged" {
 		// team-wait.sh asks before it wakes Crius for a sweep line of a tab: exit 0 when OWNER-CLICK posted its live prompt
 		if !wakewatch.ClickFlagged(store.Home(), time.Now(), os.Args[2], func() (string, error) { return reread(os.Args[2]) }) {
@@ -151,7 +159,7 @@ func main() {
 		return
 	}
 	if len(os.Args) > 1 {
-		fmt.Fprintln(os.Stderr, "usage: crius-wakewatch [after-boot | clicks | flagged <surface> | gone <surface> | signin | provider-errors [-fixtures DIR] | restart <project:role> [brief… | --from-ready [--dry-run]] | waiting [project:role…] | t3-remote]")
+		fmt.Fprintln(os.Stderr, "usage: crius-wakewatch [after-boot | clicks | cmux-closed | flagged <surface> | gone <surface> | signin | provider-errors [-fixtures DIR] | restart <project:role> [brief… | --from-ready [--dry-run]] | waiting [project:role…] | t3-remote]")
 		os.Exit(2)
 	}
 	// Messages held on an earlier run go first, so a new alert never jumps ahead of an older one.

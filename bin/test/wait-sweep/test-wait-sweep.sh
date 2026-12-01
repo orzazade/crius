@@ -120,7 +120,7 @@ EOF
 log="$tmp/waits.log"; state="$tmp/state/seen"
 runsweep() {
   stdout=$(env PATH="$here/fake-cmux:$PATH" FAKE_CMUX_DIR="${FIX:-$fx}" CRIUS_WAITS_LOG="$log" \
-    CRIUS_SWEEP_STATE="$state" bash "$sweep" 2>"$tmp/err"); rc=$?
+    CRIUS_SWEEP_STATE="$state" CRIUS_WAKEWATCH="${CRIUS_WAKEWATCH:-$tmp/no-wakewatch}" bash "$sweep" 2>"$tmp/err"); rc=$?
 }
 # norm: drop the leading timestamp, write at=HH:MM:SS as at=AT
 norm() { sed -E 's/^[^ ]+ //; s/ at=[0-9]{2}:[0-9]{2}:[0-9]{2} / at=AT /' "$log" 2>/dev/null; }
@@ -179,6 +179,20 @@ fx2="$tmp/cmux2"; mkdir -p "$fx2"; echo "Error: socket not found" > "$fx2/tree.f
 log="$tmp/waits2.log"; state="$tmp/state2/seen"
 FIX="$fx2" runsweep
 [ "$rc" = 0 ] && has_re tree_error '^WAIT waits:sweep -> crius — error sweep_error "-" surface=- at=AT — cmux tree failed \(rc=1\): Error: socket not found$' || bad tree_error "rc=$rc"
+
+# cmux closed ("No live cmux socket found") is a state: the sweep hands it to crius-wakewatch cmux-closed, which tells
+# Crius once when a role lives in cmux; the sweep itself writes no line (12-01 23:32: one more wake per close)
+fx8="$tmp/cmux8"; mkdir -p "$fx8"
+echo "Error: No live cmux socket found. Tried: /home/u/.local/state/cmux/cmux.sock /tmp/cmux.sock" > "$fx8/tree.fail"
+printf '#!/bin/bash\necho "$*" >> "%s"\nexit "${FAKE_WW_RC:-0}"\n' "$fx8/ww.calls" > "$fx8/crius-wakewatch"; chmod +x "$fx8/crius-wakewatch"
+log="$tmp/waits8.log"; state="$tmp/state8/seen"
+CRIUS_WAKEWATCH="$fx8/crius-wakewatch" FIX="$fx8" runsweep
+if [ "$rc" = 0 ] && ! grep -q sweep_error "$log" 2>/dev/null; then ok closed_cmux_no_line; else bad closed_cmux_no_line "rc=$rc $(cat "$log" 2>/dev/null)"; fi
+[ "$(cat "$fx8/ww.calls" 2>/dev/null)" = cmux-closed ] && ok closed_cmux_told_wakewatch || bad closed_cmux_told_wakewatch "$(cat "$fx8/ww.calls" 2>/dev/null)" cmux-closed
+# ... and when crius-wakewatch cannot tell, the sweep says it as before: never silent
+log="$tmp/waits9.log"; state="$tmp/state9/seen"
+FAKE_WW_RC=1 CRIUS_WAKEWATCH="$fx8/crius-wakewatch" FIX="$fx8" runsweep
+has_re closed_cmux_helper_failed '^WAIT waits:sweep -> crius — error sweep_error "-" surface=- at=AT — cmux tree failed \(rc=1\): Error: No live cmux socket found\..*; crius-wakewatch cmux-closed failed \(rc=1\)'
 
 # cmux tree answers late: the retry reads the tabs, no error (live 10-30 20:25: "cmux tree timed out after 2s")
 fx6="$tmp/cmux6"; mkdir -p "$fx6"; touch "$fx6/tree.slow"

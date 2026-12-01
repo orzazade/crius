@@ -279,10 +279,19 @@ func Run(d Deps) error {
 	screens, scrErr := d.Screens()
 	alerts = append(alerts, rearm(d, &st, ss, sesErr, screens, scrErr, watch, park)...)
 	alerts = append(alerts, rigDown(d, &st, ss, sesErr, watch, park)...)
-	if err := scrErr; err != nil {
+	if err := scrErr; CmuxClosed(err) {
+		// cmux closed is a state, not a failed look: told once when a role lives in it (cmuxclosed.go)
+		if gerr := CmuxGone(d.Home, d.Now); gerr != nil {
+			alerts = append(alerts, [2]string{"cmux-closed", "wakewatch found cmux closed and failed to say so: " + gerr.Error()})
+		}
+		hv.blind = true
+	} else if err != nil {
 		alerts = append(alerts, [2]string{screensFailed, "the tab check failed to look: " + err.Error()})
 		hv.blind = true
 	} else {
+		if berr := CmuxBack(d.Home, d.Now); berr != nil {
+			alerts = append(alerts, [2]string{"cmux-back", "wakewatch found cmux back and failed to say so: " + berr.Error()})
+		}
 		var sa screenAsks
 		alerts = append(alerts, waiting(&st, d, watch, park, screens, hv, &sa)...)
 		alerts = append(alerts, queueAsks(d, sa)...)
@@ -1229,7 +1238,7 @@ func tools(d Deps) [][2]string {
 	res := d.Tools()
 	names := make([]string, 0, len(res))
 	for name, err := range res {
-		if err != nil {
+		if err != nil && !(name == "cmux" && CmuxClosed(err)) { // cmux closed: the tab check says it (cmuxclosed.go)
 			names = append(names, name)
 		}
 	}
@@ -1488,7 +1497,7 @@ func asksOwner(text string) bool {
 func unnamed(d Deps, screens []Screen) [][2]string {
 	var alerts [][2]string
 	wss, err := d.Workspaces()
-	if err != nil {
+	if err != nil && !CmuxClosed(err) { // cmux closed: the tab check says it (cmuxclosed.go)
 		alerts = append(alerts, [2]string{"looks-failed", "the workspace name and colour check failed to look: " + err.Error()})
 	}
 	for _, w := range wss {

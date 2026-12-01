@@ -176,8 +176,14 @@ func clicks(d ClickDeps, crius map[string]bool) error {
 		return err
 	}
 	screens, err := d.Screens()
+	if CmuxClosed(err) {
+		return CmuxGone(d.Home, d.Now) // cmux closed is a state, not a failed look (cmuxclosed.go)
+	}
 	if err != nil {
 		return failedLook(err) // a cmux read that may work next minute (looks.go)
+	}
+	if err := CmuxBack(d.Home, d.Now); err != nil {
+		return err
 	}
 	next := map[string]flagged{}
 	var posts, posted []string
