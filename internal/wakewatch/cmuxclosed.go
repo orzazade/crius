@@ -54,11 +54,17 @@ func cmuxRoles(home string, now time.Time) ([]string, error) {
 		}
 		// the role file is written when a session takes the role; its session file holds its last event (review of
 		// 5f2527c, P1-2: a role started two days ago that spoke a minute ago lives in cmux)
+		if r.Surface == "" || roleThread(home, r) != "" {
+			continue
+		}
 		last := r.Time
 		if cur, err := sessionstate.Read(filepath.Join(home, "sessions"), r.SessionID); err == nil && cur.Time.After(last) {
 			last = cur.Time
+		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			failed = append(failed, err)
+			continue
 		}
-		if r.Surface == "" || roleThread(home, r) != "" || now.Sub(last) > cmuxRoleWindow {
+		if now.Sub(last) > cmuxRoleWindow {
 			continue
 		}
 		if closed, err := sessionstate.IsClosed(dir, project, role, r.SessionID); err != nil {
@@ -110,6 +116,21 @@ func CmuxGone(home string, now time.Time) error {
 		return err
 	}
 	return nil
+}
+
+// cmuxTold gives the roles the told close named (cmuxMark), as project:role; none when no close is told.
+func cmuxTold(home string) map[string]bool {
+	b, err := os.ReadFile(cmuxMark(home))
+	if err != nil {
+		return nil // no mark: no close told; a mark that does not read holds nothing back
+	}
+	out := map[string]bool{}
+	for i, f := range strings.Fields(string(b)) {
+		if i > 0 { // the first word is when it was told
+			out[f] = true
+		}
+	}
+	return out
 }
 
 // CmuxBack is called by a watch whose cmux read worked: when the close was told (cmuxMark), it posts one INFO that cmux

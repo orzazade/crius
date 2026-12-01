@@ -1639,6 +1639,9 @@ func wrongFolder(d Deps, st *state, h *hooks) [][2]string {
 			}
 			continue
 		}
+		if CmuxClosed(err) { // cmux closed keeps no record to read: a state, said once by CmuxGone (cmuxclosed.go)
+			continue
+		}
 		if err != nil {
 			unread = cmp.Or(unread, err)
 			continue

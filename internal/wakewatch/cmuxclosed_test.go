@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orzazade/crius/internal/sessionstate"
 	"github.com/orzazade/crius/internal/testutil"
 )
 
@@ -193,5 +194,62 @@ func TestCmuxBackThatCannotPostTriesAgain(t *testing.T) {
 	}
 	if back := linesOf(t, home, "INFO"); len(back) != 1 {
 		t.Fatalf("INFO lines %q, want 1 once the bus takes it", back)
+	}
+}
+
+// Second review of the change, P2: a close takes every cmux role's Claude with it. The one ALERT names them; the
+// dead-role check does not say each again while cmux stays closed.
+func TestACmuxCloseIsOneWakeNotOnePerRole(t *testing.T) {
+	home := setup(t, nil)
+	cmuxRole(t, home, "quotes", "lead", t0)
+	cmuxRole(t, home, "quotes", "qa", t0)
+	f := &fake{ses: []Session{{Name: "quotes · lead", ID: "s-lead"}, {Name: "quotes · qa", ID: "s-qa"}}}
+	cmuxSweep(t, home, f, 0, nil) // both live in cmux
+	f.ses = nil
+	for _, m := range []int{5, 10, 15, 20, 25, 30} {
+		cmuxSweep(t, home, f, m, errors.New(noSocket))
+	}
+	var wakes []string
+	for _, l := range append(linesOf(t, home, "ALERT"), f.sent...) {
+		if strings.Contains(l, "cmux") || strings.Contains(l, "no live Claude") {
+			wakes = append(wakes, l)
+		}
+	}
+	if len(wakes) != 1 || !strings.Contains(wakes[0], "quotes:lead, quotes:qa") {
+		t.Fatalf("a close with two cmux roles: %d wakes, want 1 naming both: %q", len(wakes), wakes)
+	}
+}
+
+// Second review of the change, P2: a Claude still live in a cmux tab's surface while the app is closed has no restore
+// record to read; that is the closed state, not an unreadable record.
+func TestCmuxClosedIsNoUnreadRestoreRecord(t *testing.T) {
+	home := setup(t, nil)
+	role := hookState("s1", sessionstate.Idle, "quotes", "p3")
+	dir := filepath.Join(t.TempDir(), ".claude-max")
+	role.Config, role.Filed, role.Workspace = dir, dir, "W1"
+	if err := sessionstate.WriteRole(filepath.Join(home, "roles"), role, true); err != nil {
+		t.Fatal(err)
+	}
+	f := &fake{ses: []Session{{Name: "quotes · p3", ID: "s1"}}, states: []sessionstate.State{role}}
+	for _, m := range []int{0, 5, 10} {
+		cmuxSweep(t, home, f, m, errors.New(noSocket))
+		f.rsErr = fmt.Errorf("cmux restore: %s", noSocket)
+	}
+	for _, l := range f.sent {
+		if strings.Contains(l, "restore") {
+			t.Fatalf("restore check while cmux is closed: %q", l)
+		}
+	}
+	// positive control: the same record unreadable for another reason is still said
+	for _, m := range []int{15, 20} {
+		f.rsErr = errors.New("cmux restore: Command timed out")
+		cmuxSweep(t, home, f, m, nil)
+	}
+	said := false
+	for _, l := range f.sent {
+		said = said || strings.Contains(l, "could not read a cmux tab's restore record")
+	}
+	if !said {
+		t.Fatalf("an unreadable restore record was not said: %q", f.sent)
 	}
 }

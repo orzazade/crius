@@ -66,8 +66,12 @@ func main() {
 	if len(os.Args) == 2 && os.Args[1] == "cmux-closed" {
 		// wait-sweep.sh found cmux closed: tell Crius once per close when a role lives in cmux, else nothing (wakewatch.CmuxGone).
 		// cmux may have opened since the sweep's read: one that answers a ping now is not closed (review of 5f2527c, P2-7)
-		if res := ask(map[string][]string{"cmux": toolChecks["cmux"]}); res["cmux"] == nil {
+		switch ping := ask(map[string][]string{"cmux": toolChecks["cmux"]})["cmux"]; {
+		case ping == nil:
 			return
+		case !wakewatch.CmuxClosed(ping): // neither open nor closed: the sweep says its own line
+			fmt.Fprintln(os.Stderr, "crius-wakewatch cmux-closed: cmux is neither open nor closed now:", ping)
+			os.Exit(1)
 		}
 		if err := wakewatch.CmuxGone(store.Home(), time.Now()); err != nil {
 			fmt.Fprintln(os.Stderr, "crius-wakewatch cmux-closed:", err)

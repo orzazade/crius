@@ -107,8 +107,8 @@ func prompts(d PromptDeps) error {
 		screens, cmuxErr = nil, CmuxGone(d.Home, d.Now)
 	} else if err != nil {
 		return failedLook(err) // a cmux read that may work next minute (looks.go)
-	} else if err := CmuxBack(d.Home, d.Now); err != nil {
-		return err
+	} else {
+		cmuxErr = CmuxBack(d.Home, d.Now) // said with the run's other errors; the checks below still run
 	}
 	// projects.toml unread: no session is known to be Crius's, so every Azure DevOps ask is the owner's (Clicks says why)
 	crius, _ := criusRuns(d.Home)

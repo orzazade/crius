@@ -45,6 +45,7 @@ func deadRoles(d Deps, st *state, ss []Session, sesErr error, watch projects, pa
 	for _, s := range ss {
 		live[s.ID] = true
 	}
+	told := cmuxTold(d.Home)  // the roles a cmux close named: their deaths are that close, said once (cmuxclosed.go)
 	var leads map[string]bool // read once a dead role needs its leads
 	var leadErr error
 	var out [][2]string
@@ -80,6 +81,9 @@ func deadRoles(d Deps, st *state, ss []Session, sesErr error, watch projects, pa
 		} else if closed {
 			delete(st.Roles, k)
 			continue
+		}
+		if told[project+":"+role] {
+			continue // keeps when it was last seen live: still dead once cmux is back, it is said then
 		}
 		e, ok := st.Roles[k]
 		if !ok { // started and ended between two runs; on the first run nothing is known to have died
