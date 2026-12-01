@@ -5,7 +5,6 @@ package recall
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -13,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/orzazade/crius/internal/store"
 )
 
 // maxAge is how old the newest complete ingest run may be: two missed 10-minute runs, as in the watchdog.
@@ -61,25 +62,19 @@ const maxCommits = 3
 
 // Freshness is the store's status: complete when the newest ingest run is complete and at most maxAge old.
 func Freshness(db *sql.DB, now time.Time) (string, []string, error) {
-	var finished, status, stats sql.NullString
-	err := db.QueryRow("select finished, status, stats from source_run order by id desc limit 1").Scan(&finished, &status, &stats)
-	if err == sql.ErrNoRows {
-		return "partial", []string{"no ingest run recorded"}, nil
-	}
+	run, err := store.ReadLastRun(db)
 	if err != nil {
 		return "", nil, err
 	}
-	if status.String != "complete" {
-		why := fmt.Sprintf("last ingest run (%s) is %s", finished.String, status.String)
-		var st struct{ Warnings []string }
-		if json.Unmarshal([]byte(stats.String), &st) == nil && len(st.Warnings) > 0 {
-			why += ": " + st.Warnings[0]
-		}
-		return "partial", []string{why}, nil
+	if run == nil {
+		return "partial", []string{"no ingest run recorded"}, nil
 	}
-	t, err := time.Parse(time.RFC3339, finished.String)
+	if run.Status != "complete" {
+		return "partial", []string{"last ingest run is " + run.Why()}, nil
+	}
+	t, err := time.Parse(time.RFC3339, run.Finished)
 	if err != nil {
-		return "partial", []string{fmt.Sprintf("last ingest run has a bad finish time %q", finished.String)}, nil
+		return "partial", []string{fmt.Sprintf("last ingest run has a bad finish time %q", run.Finished)}, nil
 	}
 	if age := now.Sub(t); age > maxAge {
 		return "partial", []string{fmt.Sprintf("last ingest run finished %s ago (it runs every 10 min)", age.Round(time.Minute))}, nil

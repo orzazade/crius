@@ -36,8 +36,11 @@ const (
 )
 
 type Stats struct {
-	Status                                           string
-	Warnings                                         []string
+	Status   string
+	Warnings []string
+	// PartialBecause holds each warning that made the run partial, short; the run is partial exactly when it has one
+	// (12-01: Crius blamed the unknown types for a partial run whose reason was a git warning on another line).
+	PartialBecause                                   []string `json:",omitempty"`
 	UnknownTypes                                     map[string]int
 	BadLines, Redactions, Synthetic, SessionsTouched int
 	StepRuns, DecisionChecks                         int            // steps.go: heavy runs read, decisions checked
@@ -51,7 +54,6 @@ type runner struct {
 	db      *sql.DB
 	cfg     *config
 	st      *Stats
-	partial bool
 	touched map[string]bool
 	// worktrees: each session's recorded git worktree (store.Worktrees), read at the start and again by recordWorktrees.
 	worktrees map[string]*store.Worktree
@@ -62,7 +64,45 @@ func utcNow() string { return time.Now().UTC().Format("2006-01-02T15:04:05Z") }
 func (r *runner) warn(partial bool, format string, args ...any) {
 	msg, _ := redact.Redact(fmt.Sprintf(format, args...))
 	r.st.Warnings = append(r.st.Warnings, msg)
-	r.partial = r.partial || partial
+	if partial {
+		r.st.addReason(msg)
+	}
+}
+
+// addReason adds a warning that makes the run partial, as one short line: the home folder as ~, spaces and new lines
+// as one space (git's stderr has two lines), at most 200 characters, and once only.
+func (st *Stats) addReason(w string) {
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		w = strings.ReplaceAll(w, h+"/", "~/")
+	}
+	w = strings.Join(strings.Fields(w), " ")
+	if r := []rune(w); len(r) > 200 {
+		w = string(r[:199]) + "…"
+	}
+	if !slices.Contains(st.PartialBecause, w) {
+		st.PartialBecause = append(st.PartialBecause, w)
+	}
+	st.Status = "partial"
+}
+
+// markPartial makes the run partial for a reason found after Run recorded it (the backup), on its source_run row too,
+// so the watchdog and the reports read the same reason as the log line (review 12-01).
+func markPartial(home string, st *Stats, reason string) error {
+	reason, _ = redact.Redact(reason) // stored, like every warning
+	st.Warnings = append(st.Warnings, reason)
+	st.addReason(reason)
+	stats, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	db, err := store.Open(home)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.Exec("update source_run set status = ?, stats = ? where id = (select max(id) from source_run)", st.Status,
+		string(stats))
+	return err
 }
 
 // text redacts and shortens a value before it is stored.
@@ -358,7 +398,7 @@ func Run(home string) (*Stats, error) {
 	}
 	r.st.SessionsTouched = len(r.touched)
 	r.st.Status = "complete"
-	if r.partial {
+	if len(r.st.PartialBecause) > 0 {
 		r.st.Status = "partial"
 	}
 	stats, err := json.Marshal(r.st)
@@ -417,8 +457,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if _, err := BackupIfDue(home, time.Now()); err != nil {
-		st.Status = "partial"
-		st.Warnings = append(st.Warnings, fmt.Sprintf("backup failed: %v", err))
+		if merr := markPartial(home, st, fmt.Sprintf("backup failed: %v", err)); merr != nil {
+			fmt.Fprintf(stderr, "error: the backup failure is not on the run's row: %v\n", merr)
+		}
 	}
 	if st.Status == "complete" {
 		hb, tmp := filepath.Join(home, "heartbeat"), filepath.Join(home, ".heartbeat.tmp")
@@ -441,8 +482,12 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		unwatched = append(unwatched, fmt.Sprintf("%s=%d", s, n))
 	}
 	sort.Strings(unwatched)
+	status := st.Status
+	if len(st.PartialBecause) > 0 {
+		status += " because: " + store.JoinReasons(st.PartialBecause) + " |"
+	}
 	fmt.Fprintf(stdout, "%s %s sessions=%d unknown=%v bad=%d synthetic=%d redactions=%d warnings=%d steps=%d unwatched=%v\n", utcNow(),
-		st.Status, st.SessionsTouched, types, st.BadLines, st.Synthetic, st.Redactions, len(st.Warnings), st.StepRuns, unwatched)
+		status, st.SessionsTouched, types, st.BadLines, st.Synthetic, st.Redactions, len(st.Warnings), st.StepRuns, unwatched)
 	for i, w := range st.Warnings {
 		if i == 20 {
 			fmt.Fprintf(stdout, "  ... %d more\n", len(st.Warnings)-20)

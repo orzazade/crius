@@ -111,7 +111,16 @@ func TestStaleFailedOrMissingIngestIsPartial(t *testing.T) {
 	}
 	exec(t, db, "insert into source_run (started, finished, status, stats) values (?,?,?,?)",
 		"2026-10-16T11:59:30Z", "2026-10-16T11:59:40Z", "partial", `{"Warnings":["git: repo x missing"]}`)
-	if r = find(t, db, Query{Text: "x"}); r.Status != "partial" || !strings.Contains(strings.Join(r.Reasons, ";"), "repo x missing") {
+	if r = find(t, db, Query{Text: "x"}); r.Status != "partial" || !strings.Contains(strings.Join(r.Reasons, ";"), "no reason recorded") {
+		t.Fatal(r.Status, r.Reasons) // a run from before PartialBecause: its first warning need not be why (12-01)
+	}
+	// 12-01: the reason is the warning that made the run partial, never the first warning or the unknown types.
+	exec(t, db, "insert into source_run (started, finished, status, stats) values (?,?,?,?)",
+		"2026-10-16T11:59:50Z", "2026-10-16T11:59:55Z", "partial", `{"Warnings":["3 requests have a model with no list price",`+
+			`"git: repo x missing"],"PartialBecause":["git: repo x missing"],"UnknownTypes":{"data-flow-records":74}}`)
+	r = find(t, db, Query{Text: "x"})
+	if why := strings.Join(r.Reasons, ";"); r.Status != "partial" ||
+		why != "last ingest run is partial (2026-10-16T11:59:55Z) because: git: repo x missing" {
 		t.Fatal(r.Status, r.Reasons)
 	}
 	exec(t, db, "delete from source_run")

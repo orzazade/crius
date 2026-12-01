@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orzazade/crius/internal/store"
 	"github.com/orzazade/crius/internal/testutil"
 )
 
@@ -245,5 +246,44 @@ func TestAStaleStreakAlertsAgainEverySixHours(t *testing.T) {
 	// the clock moved back after the last alert: its mark lies in the future, and the alert is due, not held 6 h more
 	if got := w.watch(w.now.Add(5*time.Hour), time.Time{}); len(got) != 3 {
 		t.Fatalf("a mark in the future held the alert: %q", got)
+	}
+}
+
+// 12-01: runs stayed partial on a git warning while the line showed unknown types, and the reader guessed wrong. The
+// alert names the last run's own reasons, so nobody has to guess from ingest.log.
+func TestAStaleHeartbeatAlertSaysWhyTheLastRunWasPartial(t *testing.T) {
+	w := newWC(t)
+	w.age(w.hb, 40*time.Minute)
+	w.age(w.tx, time.Minute)
+	db, err := store.Open(w.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("insert into source_run (started, finished, status, stats) values (?,?,?,?)", "2026-12-01T07:45:00Z",
+		"2026-12-01T07:45:09Z", "partial", `{"Status":"partial","Warnings":["3 requests have a model with no list price",`+
+			`"git ~/Projects/scifi/axon: branches diverged"],"PartialBecause":["git ~/Projects/scifi/axon: branches diverged"],`+
+			`"UnknownTypes":{"data-flow-records":74}}`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	got := w.watch(w.now, time.Time{})
+	want := "last ingest run is partial (2026-12-01T07:45:09Z) because: git ~/Projects/scifi/axon: branches diverged"
+	if len(got) != 1 || !strings.Contains(got[0], want) || strings.Contains(got[0], "data-flow-records") ||
+		strings.Contains(got[0], "list price") {
+		t.Fatalf("want the alert to hold %q only as the reason, got %q", want, got)
+	}
+}
+
+// With no record store yet the alert says no run is recorded, and the watchdog does not create one.
+func TestAStaleHeartbeatAlertWithNoStoreSaysNoRunIsRecorded(t *testing.T) {
+	w := newWC(t)
+	w.age(w.hb, 40*time.Minute)
+	w.age(w.tx, time.Minute)
+	got := w.watch(w.now, time.Time{})
+	if len(got) != 1 || !strings.Contains(got[0], "; no ingest run recorded") {
+		t.Fatal(got)
+	}
+	if _, err := os.Stat(filepath.Join(w.home, "state", "record.db")); !os.IsNotExist(err) {
+		t.Fatalf("the watchdog made a record store: %v", err)
 	}
 }

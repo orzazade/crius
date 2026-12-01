@@ -177,13 +177,36 @@ func Check(home string, now, wake time.Time, maxAge time.Duration) error {
 	if !stamp.IsZero() {
 		what = fmt.Sprintf("ingest heartbeat %d min old", int(now.Sub(stamp).Minutes()))
 	}
-	if err := Post(home, now, what+" while transcripts grow; see ~/.crius/logs/ingest.log"+again); err != nil {
+	if err := Post(home, now, what+" while transcripts grow; see ~/.crius/logs/ingest.log"+again+lastRun(home)); err != nil {
 		return err
 	}
 	if err := os.WriteFile(seen, []byte(key+"\n"), 0o600); err != nil {
 		return err
 	}
 	return os.Chtimes(seen, now, now)
+}
+
+// lastRun gives the newest ingest run and why it is not complete, as "; last ingest run is partial (<finished>) because:
+// <reasons>", so the alert never leaves the reader to guess from the counts in ingest.log (12-01). A store that cannot
+// be read says so; a missing one is not created.
+func lastRun(home string) string {
+	path := filepath.Join(home, "state", "record.db")
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return "; no ingest run recorded"
+	}
+	db, err := store.Open(home)
+	if err != nil {
+		return "; the last ingest run cannot be read: " + err.Error()
+	}
+	defer db.Close()
+	run, err := store.ReadLastRun(db)
+	switch {
+	case err != nil:
+		return "; the last ingest run cannot be read: " + err.Error()
+	case run == nil:
+		return "; no ingest run recorded"
+	}
+	return "; last ingest run is " + run.Why()
 }
 
 // Post appends one ALERT line from the watchdog to Crius's bus, redacted (an error can quote a config value).

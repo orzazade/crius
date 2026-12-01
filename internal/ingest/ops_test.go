@@ -285,3 +285,67 @@ func TestAnExistingBackupStillNeedsAFolderSync(t *testing.T) {
 		t.Fatal("a folder that cannot be synced passed as backed up")
 	}
 }
+
+// 12-01 11:49: the run line said "partial … unknown=[data-flow-records=74 tools-used=4] … warnings=1", and Crius blamed
+// the unknown types; the reason was a git warning on the next line. The run line names every reason it is partial, and
+// only those: unknown marker types are counted, never a reason.
+func TestThePartialRunLineSaysWhyAndNotTheUnknownTypes(t *testing.T) {
+	x, repo := gitCase(t)
+	testutil.Write(t, filepath.Join(repo, "a.txt"), "1\n")
+	testutil.CommitAll(t, repo)
+	testutil.Git(t, repo, "checkout", "-q", "-b", "wt")
+	testutil.Write(t, filepath.Join(repo, "b.txt"), "2\n")
+	testutil.CommitAll(t, repo)
+	testutil.Git(t, repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+	testutil.Git(t, repo, "checkout", "-q", "main")
+	testutil.Write(t, filepath.Join(repo, "c.txt"), "3\n")
+	testutil.CommitAll(t, repo)
+	testutil.Write(t, x.tx, lines(
+		map[string]any{"type": "data-flow-records", "v": 1, "sessionId": "s1", "records": []any{}},
+		map[string]any{"type": "tools-used", "tools": []any{"Bash"}, "sessionId": "s1"},
+	))
+	rc, out := mainRun(t, "--repo", testutil.RepoRoot(t))
+	first, _, _ := strings.Cut(out, "\n")
+	if rc != exitPartial || !strings.Contains(first, " partial because: git ") || !strings.Contains(first, filepath.Base(repo)+": branches diverged") {
+		t.Fatalf("rc %d, the run line does not say why it is partial:\n%s", rc, out)
+	}
+	why, _, _ := strings.Cut(first[strings.Index(first, "because:"):], " | ")
+	if strings.Contains(why, "data-flow-records") || strings.Contains(why, "tools-used") || !strings.Contains(first, "unknown=[data-flow-records=1 tools-used=1]") {
+		t.Fatalf("the reason %q names the unknown types, or the counts are gone:\n%s", why, first)
+	}
+}
+
+// Review 12-01: a backup that fails after Run recorded the run made only the log line partial; the row said complete,
+// so the watchdog and the reports said complete too.
+func TestABackupFailureIsOnTheRunsRowToo(t *testing.T) {
+	x := newIC(t, cfg{})
+	st := x.run()
+	if st.Status != "complete" {
+		t.Fatal(st.Status, st.Warnings)
+	}
+	if err := markPartial(x.home, st, "backup failed: disk full"); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(x.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	run, err := store.ReadLastRun(db)
+	if err != nil || run.Status != "partial" || len(run.Because) != 1 || run.Because[0] != "backup failed: disk full" {
+		t.Fatalf("%+v %v", run, err)
+	}
+}
+
+// A reason is one short line, given once: git's stderr has two lines, and one bad log can repeat a warning many times.
+func TestAReasonIsOneShortLineGivenOnce(t *testing.T) {
+	h, _ := os.UserHomeDir()
+	st := &Stats{}
+	st.addReason("git " + h + "/Projects/x: fatal: ambiguous argument\nUse '--' to separate")
+	st.addReason("git " + h + "/Projects/x: fatal: ambiguous argument\nUse '--' to separate")
+	st.addReason(strings.Repeat("y", 300))
+	eq(t, st.Status, "partial")
+	eq(t, len(st.PartialBecause), 2)
+	eq(t, st.PartialBecause[0], "git ~/Projects/x: fatal: ambiguous argument Use '--' to separate")
+	eq(t, len([]rune(st.PartialBecause[1])), 200)
+}
