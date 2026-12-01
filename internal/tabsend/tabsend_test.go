@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -89,7 +90,8 @@ func (f *fakeTmux) run(line string) ([]byte, error) {
 		if mode == "" {
 			mode = "0"
 		}
-		return []byte(strings.Join([]string{"%1", sess, win, "3", "0", mode}, "\t") + "\n"), nil
+		return []byte(tmuxFormat(argv[len(argv)-1], map[string]string{"pane_id": "%1", "session_name": sess,
+			"window_name": win, "window_index": "3", "pane_index": "0", "pane_in_mode": mode}) + "\n"), nil
 	}
 	if argv[3] != "%1" {
 		return []byte("fake tmux: keys and reads go to the pane id, not " + argv[3]), errors.New("exit status 1")
@@ -369,6 +371,15 @@ func TestSendTakesAWindowByIndex(t *testing.T) {
 	}
 }
 
+// A window name may hold ":" (a session name cannot): it comes last in the format and keeps the rest of the line.
+func TestSendTakesAWindowWhoseNameHoldsAColon(t *testing.T) {
+	f := newFake()
+	f.target = "team:q:a"
+	if err := Send(f.run, "team:3", wake); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+}
+
 func TestSendRefusesAPaneInCopyMode(t *testing.T) {
 	f := newFake()
 	f.mode = "1"
@@ -430,6 +441,20 @@ type clearTab struct {
 
 func newClearTab(t *testing.T, after string) *clearTab {
 	return &clearTab{fakeTmux: newFake(), t: t, after: after}
+}
+
+// tmuxFormat prints format as tmux 3.6 does: each #{name} becomes its value, and a tab or other control character
+// becomes "_" (12-01: resolve split on tabs, and every real send failed while this fake still printed them).
+func tmuxFormat(format string, vals map[string]string) string {
+	out := regexp.MustCompile(`#\{([a-z_]+)\}`).ReplaceAllStringFunc(format, func(v string) string {
+		return vals[v[2:len(v)-1]]
+	})
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '_'
+		}
+		return r
+	}, out)
 }
 
 func (c *clearTab) run(line string) ([]byte, error) {

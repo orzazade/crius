@@ -25,7 +25,8 @@ func Sizes(paths []string) (map[string]int64, int) {
 			continue
 		}
 		var n int64
-		var dev int32 = -1
+		var dev uint64 // st.Dev is int32 on darwin and uint64 on linux
+		seenDev := false
 		filepath.WalkDir(p, func(_ string, d fs.DirEntry, err error) error {
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
@@ -42,9 +43,9 @@ func Sizes(paths []string) (map[string]int64, int) {
 				return nil // gone since the listing
 			}
 			if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-				if dev == -1 {
-					dev = st.Dev
-				} else if st.Dev != dev {
+				if !seenDev {
+					dev, seenDev = uint64(st.Dev), true
+				} else if uint64(st.Dev) != dev {
 					if d.IsDir() {
 						return fs.SkipDir
 					}

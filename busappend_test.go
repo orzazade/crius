@@ -19,6 +19,7 @@ var knownAppends = map[string]string{
 	"cmd/bus-post/main.go:appendRefusal":          "logs/bus-post-refused.log",
 	"cmd/crius-hook/main.go:appendLog":            "logs/crius-hook.log",
 	"cmd/crius-statusline/main.go:refresh":        "logs/ent-refresh.log",
+	"cmd/crius-tidy/main.go:history":              "state/crius/disk-history.tsv",
 	"internal/board/board.go:Update":              "the board's <board>.events.log",
 	"internal/dispatch/dispatch.go:appendLine":    "the dispatcher's landed.log",
 	"internal/playbook/playbook.go:saveLost":      "the playbook's dropped.jsonl",

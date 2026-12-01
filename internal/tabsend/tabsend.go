@@ -127,25 +127,29 @@ func Send(run Runner, target, text string) error {
 // an error, and every key would go there.
 func resolve(run Runner, target string) (string, error) {
 	m := targetRe.FindStringSubmatch(target)
-	out, err := run("tmux display-message -t " + quote(target) + " -p " +
-		quote("#{pane_id}\t#{session_name}\t#{window_name}\t#{window_index}\t#{pane_index}\t#{pane_in_mode}"))
+	// Fields are split by ":", never a tab: tmux 3.6 prints a tab in a format as "_" (12-01: every tmux send failed).
+	// A session name cannot hold ":" (tmux turns it into "_"); a window name can, so it comes last and keeps the rest.
+	out, err := run("tmux display-message -t " + quote(target) + " -p " + quote(resolveFormat))
 	if err != nil {
 		return "", fmt.Errorf("tmux display-message: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	f := strings.Split(strings.TrimRight(string(out), "\n"), "\t")
+	f := strings.SplitN(strings.TrimRight(string(out), "\n"), ":", 6)
 	if len(f) != 6 || !paneIDRe.MatchString(f[0]) {
 		return "", fmt.Errorf("tmux display-message gave %q for %s", strings.TrimSpace(string(out)), target)
 	}
-	if f[1] != m[1] || f[2] != m[2] && f[3] != m[2] || m[3] != "" && f[4] != m[3] {
-		return "", fmt.Errorf("tmux takes %s as %s:%s.%s (%s), not that pane", target, f[1], f[2], f[4], f[0])
+	id, win, pane, mode, sess, name := f[0], f[1], f[2], f[3], f[4], f[5]
+	if sess != m[1] || name != m[2] && win != m[2] || m[3] != "" && pane != m[3] {
+		return "", fmt.Errorf("tmux takes %s as %s:%s.%s (%s), not that pane", target, sess, name, pane, id)
 	}
-	if f[5] != "0" {
+	if mode != "0" {
 		return "", fmt.Errorf("pane %s is in copy mode: keys would go there", target)
 	}
 	return f[0], nil
 }
 
 var paneIDRe = regexp.MustCompile(`^%\d+$`)
+
+const resolveFormat = "#{pane_id}:#{window_index}:#{pane_index}:#{pane_in_mode}:#{session_name}:#{window_name}"
 
 // read captures the pane and gives the typed text in its box, how often the start of text shows on screen, and the
 // screen as plain text; a pane without a box is an error, since Enter would run or pick something there.

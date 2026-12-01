@@ -40,7 +40,7 @@ func pane(enterWorks bool) func(playbook.Host) tabsend.Runner {
 		return func(line string) ([]byte, error) {
 			switch {
 			case strings.Contains(line, "display-message"):
-				return []byte("%7\tquotes\tqa\t2\t0\t0\n"), nil
+				return []byte("%7:2:0:0:quotes:qa\n"), nil
 			case strings.Contains(line, "send-keys") && strings.Contains(line, " -l "):
 				typed = "hello there"
 			case strings.HasSuffix(line, " Enter") && enterWorks:
@@ -69,7 +69,7 @@ func TestExitCodes(t *testing.T) {
 		{"no input box", []string{"legion", "quotes:qa", "hi"}, func(playbook.Host) tabsend.Runner {
 			return func(line string) ([]byte, error) {
 				if strings.Contains(line, "display-message") {
-					return []byte("%7\tquotes\tqa\t2\t0\t0\n"), nil
+					return []byte("%7:2:0:0:quotes:qa\n"), nil
 				}
 				return []byte("Do you want to proceed?\n❯ 1. Yes\n"), nil
 			}

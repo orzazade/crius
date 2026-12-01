@@ -173,7 +173,8 @@ func scan(dir string) (time.Time, []repo, string, error) {
 	var newest time.Time
 	var repos []repo
 	var mount string
-	var dev int32 = -1
+	var dev uint64 // st.Dev is int32 on darwin and uint64 on linux
+	seenDev := false
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -198,9 +199,9 @@ func scan(dir string) (time.Time, []repo, string, error) {
 			return nil
 		}
 		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-			if dev == -1 {
-				dev = st.Dev
-			} else if st.Dev != dev {
+			if !seenDev {
+				dev, seenDev = uint64(st.Dev), true
+			} else if uint64(st.Dev) != dev {
 				if mount == "" {
 					mount = p
 				}
