@@ -31,7 +31,7 @@ func cmuxMark(home string) string { return filepath.Join(home, "state", "cmux-cl
 
 // cmuxRoles gives each role, as project:role, that lives in cmux: a role file in home/roles of a watched, unparked team
 // whose current session ran in a cmux tab (no T3 thread), was not closed on purpose and had an event within
-// cmuxRoleWindow. A role file that does not read is an error: not knowing is never "no role".
+// cmuxRoleWindow (the later of the role file's time and its session file's last event). A role file that does not read is an error: not knowing is never "no role".
 func cmuxRoles(home string, now time.Time) ([]string, error) {
 	dir := filepath.Join(home, "roles")
 	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
@@ -52,7 +52,13 @@ func cmuxRoles(home string, now time.Time) ([]string, error) {
 			failed = append(failed, err)
 			continue
 		}
-		if r.Surface == "" || roleThread(home, r) != "" || now.Sub(r.Time) > cmuxRoleWindow {
+		// the role file is written when a session takes the role; its session file holds its last event (review of
+		// 5f2527c, P1-2: a role started two days ago that spoke a minute ago lives in cmux)
+		last := r.Time
+		if cur, err := sessionstate.Read(filepath.Join(home, "sessions"), r.SessionID); err == nil && cur.Time.After(last) {
+			last = cur.Time
+		}
+		if r.Surface == "" || roleThread(home, r) != "" || now.Sub(last) > cmuxRoleWindow {
 			continue
 		}
 		if closed, err := sessionstate.IsClosed(dir, project, role, r.SessionID); err != nil {
@@ -107,12 +113,21 @@ func CmuxGone(home string, now time.Time) error {
 }
 
 // CmuxBack is called by a watch whose cmux read worked: when the close was told (cmuxMark), it posts one INFO that cmux
-// is back and removes the mark.
+// is back and removes the mark. One caller claims the mark by renaming it; an INFO that is not posted puts it back, so
+// the next run tries again.
 func CmuxBack(home string, now time.Time) error {
-	if err := os.Remove(cmuxMark(home)); errors.Is(err, fs.ErrNotExist) {
+	mark := cmuxMark(home)
+	claim := fmt.Sprintf("%s.back-%d", mark, os.Getpid())
+	if err := os.Rename(mark, claim); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	return watchdog.PostOn(home, "crius", "INFO", "crius:watchdog", "crius", now, "cmux is back: its tabs answer again")
+	if err := watchdog.PostOn(home, "crius", "INFO", "crius:watchdog", "crius", now, "cmux is back: its tabs answer again"); err != nil {
+		if rerr := os.Rename(claim, mark); rerr != nil {
+			return fmt.Errorf("%w; and its mark %s could not be put back: %v", err, mark, rerr)
+		}
+		return err
+	}
+	return os.Remove(claim)
 }

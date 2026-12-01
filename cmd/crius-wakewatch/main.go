@@ -64,7 +64,11 @@ func main() {
 		return
 	}
 	if len(os.Args) == 2 && os.Args[1] == "cmux-closed" {
-		// wait-sweep.sh found cmux closed: tell Crius once per close when a role lives in cmux, else nothing (wakewatch.CmuxGone)
+		// wait-sweep.sh found cmux closed: tell Crius once per close when a role lives in cmux, else nothing (wakewatch.CmuxGone).
+		// cmux may have opened since the sweep's read: one that answers a ping now is not closed (review of 5f2527c, P2-7)
+		if res := ask(map[string][]string{"cmux": toolChecks["cmux"]}); res["cmux"] == nil {
+			return
+		}
 		if err := wakewatch.CmuxGone(store.Home(), time.Now()); err != nil {
 			fmt.Fprintln(os.Stderr, "crius-wakewatch cmux-closed:", err)
 			os.Exit(1)
@@ -633,8 +637,9 @@ func ask(checks map[string][]string) map[string]error {
 			if ctx.Err() != nil {
 				err = fmt.Errorf("%s: no answer in %v", strings.Join(c, " "), toolWait)
 			} else if err != nil {
-				lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-				err = fmt.Errorf("%s: %v: %s", strings.Join(c, " "), err, strings.TrimSpace(lines[len(lines)-1]))
+				// the whole answer on one line: cmux says "No live cmux socket found. Tried:" on its first line and the paths
+				// on the next ones, and the last line alone hid that cmux was closed (review of 5f2527c, P1-1)
+				err = fmt.Errorf("%s: %v: %s", strings.Join(c, " "), err, strings.Join(strings.Fields(string(out)), " "))
 			}
 			mu.Lock()
 			res[name] = err

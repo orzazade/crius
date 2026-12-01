@@ -281,10 +281,11 @@ func Run(d Deps) error {
 	alerts = append(alerts, rigDown(d, &st, ss, sesErr, watch, park)...)
 	if err := scrErr; CmuxClosed(err) {
 		// cmux closed is a state, not a failed look: told once when a role lives in it (cmuxclosed.go)
+		// not blind: the tabs are known to be none (review of 5f2527c, P1-4: blind kept a dead role's line typed for the
+		// whole close, so its next death said nothing)
 		if gerr := CmuxGone(d.Home, d.Now); gerr != nil {
 			alerts = append(alerts, [2]string{"cmux-closed", "wakewatch found cmux closed and failed to say so: " + gerr.Error()})
 		}
-		hv.blind = true
 	} else if err != nil {
 		alerts = append(alerts, [2]string{screensFailed, "the tab check failed to look: " + err.Error()})
 		hv.blind = true

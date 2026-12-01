@@ -183,7 +183,7 @@ FIX="$fx2" runsweep
 # cmux closed ("No live cmux socket found") is a state: the sweep hands it to crius-wakewatch cmux-closed, which tells
 # Crius once when a role lives in cmux; the sweep itself writes no line (12-01 23:32: one more wake per close)
 fx8="$tmp/cmux8"; mkdir -p "$fx8"
-echo "Error: No live cmux socket found. Tried: /home/u/.local/state/cmux/cmux.sock /tmp/cmux.sock" > "$fx8/tree.fail"
+printf 'Error: No live cmux socket found. Tried:\n  /home/u/.local/state/cmux/cmux.sock\n  /tmp/cmux.sock\n' > "$fx8/tree.fail"   # cmux's own three lines
 printf '#!/bin/bash\necho "$*" >> "%s"\nexit "${FAKE_WW_RC:-0}"\n' "$fx8/ww.calls" > "$fx8/crius-wakewatch"; chmod +x "$fx8/crius-wakewatch"
 log="$tmp/waits8.log"; state="$tmp/state8/seen"
 CRIUS_WAKEWATCH="$fx8/crius-wakewatch" FIX="$fx8" runsweep

@@ -3,6 +3,7 @@ package wakewatch
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,7 +13,7 @@ import (
 )
 
 // What cmux 0.x prints when its app is not running (12-01 23:32, live).
-const noSocket = "Error: No live cmux socket found. Tried: /home/u/.local/state/cmux/cmux.sock /tmp/cmux.sock"
+const noSocket = "Error: No live cmux socket found. Tried:\n  /home/u/.local/state/cmux/cmux.sock\n  /tmp/cmux.sock"
 
 // cmuxSweep runs one five-minute sweep at minute m: the clicks job (Clicks and Prompts on one tab read, as
 // crius-wakewatch clicks does) and the five-minute Run, every cmux read giving read.
@@ -120,5 +121,77 @@ func TestCmuxThatTimesOutStillAlerts(t *testing.T) {
 	}
 	if !CmuxClosed(errors.New("cmux tree: exit status 1: "+noSocket)) || CmuxClosed(errors.New("cmux tree: Command timed out")) || CmuxClosed(nil) {
 		t.Fatal("CmuxClosed must key on cmux's own no-live-socket words only")
+	}
+}
+
+// Review of 5f2527c, P1-2: the role file is written when a session takes the role, so a team that has run in cmux for
+// two days still lives there when its session spoke a minute ago (its session file).
+func TestALongRunningCmuxRoleStillLivesInCmux(t *testing.T) {
+	home := setup(t, nil)
+	cmuxRole(t, home, "axi", "leader", t0.Add(-48*time.Hour))
+	testutil.Write(t, filepath.Join(home, "sessions", "s-leader.json"), `{"session_id":"s-leader","state":"idle","time":"`+
+		t0.Add(-time.Minute).Format(time.RFC3339)+`","project":"axi","role":"leader","surface":"surface:9"}`)
+	cmuxRole(t, home, "axi", "gone", t0.Add(-48*time.Hour)) // no session file: started and last seen two days ago
+	roles, err := cmuxRoles(home, t0)
+	if err != nil || len(roles) != 1 || roles[0] != "axi:leader" {
+		t.Fatalf("cmux roles %q (%v), want [axi:leader]", roles, err)
+	}
+}
+
+// Review of 5f2527c, P1-3: with cmux closed, Crius in a T3 thread whose messages are held is still pushed to the owner.
+func TestCmuxClosedStillChecksCriusInAT3Thread(t *testing.T) {
+	home := setup(t, nil)
+	testutil.Write(t, CriusThreadFile(home), "thread-1\n")
+	var pushed []string
+	for _, m := range []int{0, 5, 11} {
+		at := t0.Add(time.Duration(m) * time.Minute)
+		err := Prompts(PromptDeps{Home: home, Now: at, Screens: func() ([]Screen, error) {
+			return nil, fmt.Errorf("cmux tree: exit status 1: %s", noSocket)
+		}, SendCrius: func(string) error { return nil }, SendTab: func(string, string) error { return nil },
+			Live:      func(string) error { return nil },
+			Push:      func(_, title, body string) error { pushed = append(pushed, title+": "+body); return nil },
+			CriusHeld: func() (time.Time, string, error) { return t0.Add(-time.Minute), "thread busy", nil }})
+		if err != nil {
+			t.Fatal(m, err)
+		}
+	}
+	if len(pushed) != 1 || !strings.Contains(pushed[0], "thread-1") {
+		t.Fatalf("pushes %q, want one about thread-1", pushed)
+	}
+	if got := linesOf(t, home, "ALERT"); len(got) != 0 {
+		t.Fatalf("cmux closed with no cmux role: ALERT lines %q", got)
+	}
+}
+
+// Review of 5f2527c, P1-4: a closed cmux is no blind run. A role's death line that no longer holds is cleared, so its
+// next death wakes Crius again.
+func TestCmuxClosedIsNoBlindRun(t *testing.T) {
+	home := setup(t, nil)
+	testutil.Write(t, filepath.Join(home, "state", "wakewatch.json"), `{"Typed":{"dead:quotes.gone:s1":"`+
+		t0.Add(-time.Hour).Format(time.RFC3339)+`"}}`)
+	f := &fake{}
+	cmuxSweep(t, home, f, 0, errors.New(noSocket))
+	if st := testutil.Read(t, filepath.Join(home, "state", "wakewatch.json")); strings.Contains(st, "dead:quotes.gone:s1") {
+		t.Fatalf("a dead line that no longer holds was kept while cmux is closed: %s", st)
+	}
+}
+
+// Review of 5f2527c, P2-6: an INFO that is not posted keeps the mark, so the next run says cmux is back.
+func TestCmuxBackThatCannotPostTriesAgain(t *testing.T) {
+	home := setup(t, nil)
+	testutil.Write(t, cmuxMark(home), "told\n")
+	bus := filepath.Join(home, "bus")
+	if err := os.Chmod(filepath.Join(bus, "crius.log"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := CmuxBack(home, t0); err == nil {
+		t.Fatal("an INFO that was not posted gave no error")
+	}
+	os.Chmod(filepath.Join(bus, "crius.log"), 0o600)
+	if err := CmuxBack(home, t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if back := linesOf(t, home, "INFO"); len(back) != 1 {
+		t.Fatalf("INFO lines %q, want 1 once the bus takes it", back)
 	}
 }

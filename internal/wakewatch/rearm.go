@@ -107,11 +107,14 @@ func rearm(d Deps, st *state, ss []Session, sesErr error, screens []Screen, scrE
 		if i := slices.IndexFunc(states, func(s sessionstate.State) bool { return s.SessionID == r.SessionID }); i < 0 || states[i].State != sessionstate.Idle {
 			continue // busy, or a dialog open: the line waits for the tab to be idle
 		}
-		if scrErr != nil {
+		since := w.Since.Local().Format("15:04")
+		if r.Surface != "" && CmuxClosed(scrErr) {
+			continue // its tab went with cmux: CmuxGone names the role once (review of 5f2527c, P2-5)
+		}
+		if r.Surface != "" && scrErr != nil {
 			failed = append(failed, "cannot read the tabs to type into "+k+": "+scrErr.Error())
 			continue
 		}
-		since := w.Since.Local().Format("15:04")
 		if r.Surface == "" { // a T3 thread: no tab to type into; only a thread message wakes it
 			w.Said = true
 			st.Waits[k] = w

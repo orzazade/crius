@@ -861,3 +861,17 @@ func TestRestoreSaysATabCmuxDoesNotKnowIsGone(t *testing.T) {
 		}
 	}
 }
+
+// Review of 5f2527c, P1-1: cmux prints "No live cmux socket found. Tried:" and then one path per line; the tool check
+// kept only the last line, so a closed cmux read as a tool that does not answer.
+func TestAToolCheckKeepsCmuxsWholeAnswer(t *testing.T) {
+	// a script file: the words must come from its answer, not from the command line the error also names
+	bin := filepath.Join(t.TempDir(), "cmux")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf 'Error: No live cmux socket found. Tried:\\n  /a/cmux.sock\\n  /tmp/cmux.sock\\n' >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	res := ask(map[string][]string{"cmux": {bin, "ping"}})
+	if !wakewatch.CmuxClosed(res["cmux"]) {
+		t.Fatalf("tool check gave %v: a closed cmux must read as closed", res["cmux"])
+	}
+}

@@ -99,13 +99,15 @@ func prompts(d PromptDeps) error {
 		st.Tabs = map[string]openPrompt{}
 	}
 	screens, err := d.Screens()
-	if CmuxClosed(err) {
-		return CmuxGone(d.Home, d.Now) // cmux closed is a state, not a failed look (cmuxclosed.go)
-	}
-	if err != nil {
+	// cmux closed is a state, not a failed look (cmuxclosed.go): there is no tab, and the checks that need none (Crius in a
+	// T3 thread) still run (review of 5f2527c, P1-3)
+	closed := CmuxClosed(err)
+	var cmuxErr error
+	if closed {
+		screens, cmuxErr = nil, CmuxGone(d.Home, d.Now)
+	} else if err != nil {
 		return failedLook(err) // a cmux read that may work next minute (looks.go)
-	}
-	if err := CmuxBack(d.Home, d.Now); err != nil {
+	} else if err := CmuxBack(d.Home, d.Now); err != nil {
 		return err
 	}
 	// projects.toml unread: no session is known to be Crius's, so every Azure DevOps ask is the owner's (Clicks says why)
@@ -136,8 +138,11 @@ func prompts(d PromptDeps) error {
 	}
 	var toCrius, late, held []string
 	var toOps []queued
-	// a dead ops wakes Crius once it is seen so on two runs in a row: one failed read or cmux call is no restart (review)
-	if down == "" {
+	// a dead ops wakes Crius once it is seen so on two runs in a row: one failed read or cmux call is no restart (review).
+	// With cmux closed its tab is gone with the rest: CmuxGone says that once when a role lives in cmux.
+	if closed {
+		down = "cmux is closed"
+	} else if down == "" {
 		st.DownSince, st.OpsDown = time.Time{}, time.Time{}
 	} else if st.DownSince.IsZero() {
 		st.DownSince = d.Now
@@ -168,6 +173,8 @@ func prompts(d PromptDeps) error {
 			}
 		}
 		what = criusThreadStuck(d, thread)
+	case closed: // Crius in a cmux tab went with cmux: CmuxGone names its role once
+		st.T3 = ""
 	default:
 		st.T3 = ""
 		pushTab, what = criusStuck(d, screens)
@@ -288,7 +295,7 @@ func prompts(d PromptDeps) error {
 			}
 		}
 	}
-	return errors.Join(pushErr, infoErr)
+	return errors.Join(pushErr, infoErr, cmuxErr)
 }
 
 // criusStuck says what keeps Crius's own tab stuck, with the tab's surface ("" when no tab is found); "" when it is
