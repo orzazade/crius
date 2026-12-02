@@ -71,6 +71,7 @@ type fakeSweep struct {
 func (f *fakeSweep) deps(home string, now time.Time) wakewatch.ProviderDeps {
 	return wakewatch.ProviderDeps{Home: home, Now: now,
 		Threads: func() ([]wakewatch.FailedThread, error) { return f.threads, f.threadsErr },
+		Boxes:   func() ([]wakewatch.BoxTabs, error) { return nil, nil },
 		Tabs:    func() ([]wakewatch.RemoteTab, error) { return wakewatch.ReadProviderTabs(home) },
 		Capture: func(t wakewatch.RemoteTab) (string, error) {
 			s, ok := f.screens[t.String()]

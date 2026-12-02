@@ -140,7 +140,7 @@ func boxSSH(t wakewatch.RemoteTab) ([]string, error) {
 	if !tabTarget.MatchString(t.Target) {
 		return nil, fmt.Errorf("%q is not a tmux session:window", t.Target)
 	}
-	path := filepath.Join(store.Home(), "state", "playbook", "hosts.json")
+	path := hostsFile()
 	hosts, err := playbook.LoadHosts(path)
 	if err != nil {
 		return nil, err
@@ -151,6 +151,103 @@ func boxSSH(t wakewatch.RemoteTab) ([]string, error) {
 		}
 	}
 	return nil, fmt.Errorf("no box %q in %s", t.Box, path)
+}
+
+func hostsFile() string { return filepath.Join(store.Home(), "state", "playbook", "hosts.json") }
+
+// listPanes prints every tmux pane of a box, then tmux's exit code, every process's terminal and command, and ps's exit
+// code, so a listing cut short is never read as whole. ps is read because tmux names a pane's shell when that started
+// claude and stayed (a wrapper script, `sh -c 'cd … && claude'`). The window's name comes last as it may hold spaces.
+const listPanes = `tmux list-panes -a -F '#{pane_id} #{pane_tty} #{pane_active} #{pane_current_command} ` +
+	`#{session_name}:#{window_name}' 2>&1; echo "rc $?"; ps -A -o tty=,comm=; echo "ps $?"`
+
+// boxTabs lists the windows running claude on every box in the playbook's hosts.json, one ssh a box. No hosts.json is a
+// failed look: an empty list in it says there are no boxes.
+func boxTabs() ([]wakewatch.BoxTabs, error) {
+	path := hostsFile()
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	hosts, err := playbook.LoadHosts(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []wakewatch.BoxTabs
+	for _, h := range hosts {
+		b := wakewatch.BoxTabs{Box: h.Name}
+		args := append(append([]string{}, h.SSH[1:]...), h.Target, listPanes)
+		if text, err := run(nil, h.SSH[0], args...); err != nil {
+			b.Err = err
+		} else {
+			b.Tabs, b.Odd, b.Err = parsePanes(h.Name, string(text))
+		}
+		out = append(out, b)
+	}
+	return out, nil
+}
+
+// listRe is a whole listPanes output: the panes or tmux's error, its exit code, the processes.
+var listRe = regexp.MustCompile(`(?s)^(|.*?\n)rc (\d+)\n(.*)ps 0\n$`)
+
+// paneLine is one pane of listPanes: id, terminal, active, then its command and window.
+var paneLine = regexp.MustCompile(`^(%\d+) /dev/(\S+) ([01]) (.*:.*)$`)
+
+// parsePanes reads listPanes' output. A window running claude that a look by its name would not reach is in odd: a name
+// that is not tabTarget or is a number (tmux reads that as a window's index), or claude in a pane that is not the active
+// one (capture-pane reads only that). A window in a group of sessions is one tab, by its first name.
+func parsePanes(box, text string) (tabs []wakewatch.RemoteTab, odd map[string]error, err error) {
+	m := listRe.FindStringSubmatch(text)
+	if m == nil {
+		return nil, nil, fmt.Errorf("tmux list-panes and ps: cut short or failed: %.200q", text)
+	}
+	said, rc := strings.TrimRight(m[1], "\n"), m[2]
+	switch {
+	case rc == "0":
+	case rc == "127" && strings.Contains(said, "not found"),
+		rc == "1" && strings.HasPrefix(said, "no server running on "),
+		rc == "1" && strings.HasPrefix(said, "error connecting to ") && strings.HasSuffix(said, "(No such file or directory)"):
+		return nil, nil, nil
+	default:
+		return nil, nil, fmt.Errorf("tmux list-panes: exit %s: %q", rc, said)
+	}
+	claudeOn := map[string]bool{}
+	for _, l := range strings.Split(m[3], "\n") {
+		if f := strings.Fields(l); len(f) == 2 && f[1] == "claude" {
+			claudeOn[f[0]] = true
+		}
+	}
+	odd = map[string]error{}
+	seen := map[string]bool{}
+	for _, l := range strings.Split(said, "\n") {
+		if l == "" {
+			continue
+		}
+		p := paneLine.FindStringSubmatch(l)
+		if p == nil {
+			err = fmt.Errorf("tmux list-panes: line %q", l) // the other lines are still read
+			continue
+		}
+		target, claude := strings.CutPrefix(p[4], "claude ")
+		if !claude && claudeOn[p[2]] {
+			_, target, _ = strings.Cut(p[4], " ")
+			claude = true
+		}
+		if !claude || seen[p[1]] {
+			continue
+		}
+		seen[p[1]] = true
+		_, window, _ := strings.Cut(target, ":")
+		_, notNumber := strconv.Atoi(window)
+		switch {
+		case !tabTarget.MatchString(target) || notNumber == nil:
+			odd[target] = fmt.Errorf("claude runs there, and %q is not a tmux session:window the sweep can name", target)
+		case p[3] != "1":
+			odd[target] = errors.New("claude runs in a pane that is not the window's active one, and only that one is read")
+		default:
+			tabs = append(tabs, wakewatch.RemoteTab{Box: box, Target: target})
+		}
+	}
+	return tabs, odd, err
 }
 
 // tabClaude gives a claude's session file on a tab's box (its path, then its JSON on one line; the newest where config
@@ -186,11 +283,12 @@ func run(stdin io.Reader, name string, args ...string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// providerDeps is the live sweep: T3 Code's store, the tabs in wakewatch.ProviderTabsFile, Crius's bus and tab.
+// providerDeps is the live sweep: T3 Code's store, the boxes' tmux windows and the extras in
+// wakewatch.ProviderTabsFile, Crius's bus and tab.
 func providerDeps(now time.Time) wakewatch.ProviderDeps {
 	home := store.Home()
 	return wakewatch.ProviderDeps{Home: home, Now: now, Threads: failedThreads,
-		Tabs: func() ([]wakewatch.RemoteTab, error) { return wakewatch.ReadProviderTabs(home) }, Capture: captureTab,
+		Boxes: boxTabs, Tabs: func() ([]wakewatch.RemoteTab, error) { return wakewatch.ReadProviderTabs(home) }, Capture: captureTab,
 		Procs: tabProcs, Claude: tabClaude, SSH: boxSSH, SendThread: sendThread, SendTab: sendTab, SendCrius: send,
 		Post: func(typ, text string) error {
 			return watchdog.PostOn(home, "crius", typ, "crius:watchdog", "crius", now, text)
@@ -254,7 +352,8 @@ func fixtureDeps(dir string, now time.Time) (wakewatch.ProviderDeps, error) {
 			}
 			return parseFailedThreads(b)
 		},
-		Tabs: func() ([]wakewatch.RemoteTab, error) { return wakewatch.ReadProviderTabs(home) },
+		Boxes: func() ([]wakewatch.BoxTabs, error) { return nil, nil }, // a recording names its tabs in provider-tabs.txt
+		Tabs:  func() ([]wakewatch.RemoteTab, error) { return wakewatch.ReadProviderTabs(home) },
 		Capture: func(t wakewatch.RemoteTab) (string, error) {
 			s, err := tabFile(t, ".txt")
 			return tabsend.Visible(s), err

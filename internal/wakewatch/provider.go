@@ -7,17 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
 
 // The provider-error sweep restarts a session whose last turn died on a provider error (night 11-16: Crius ran it as a
 // model turn every 5 min since 11-13, 288 a day, nearly all finding nothing). It looks at every T3 Code thread whose
-// latest run failed or was interrupted, and at each remote tmux tab in providerTabsFile, and types a fixed carry-on line
-// once per stop. A second stop of the same session within providerAgain of a restart is said to Crius instead, so it
+// latest run failed or was interrupted, and at each remote tmux tab running Claude Code (found on the boxes themselves:
+// ProviderDeps.Boxes, and any extra in ProviderTabsFile), and types a fixed carry-on line once per stop. A second
+// stop of the same session within providerAgain of a restart is said to Crius instead, so it
 // never loops. Each restart is one bus line and wakes Crius; what it cannot look at is said to Crius, never "none".
 //
 // The same look at each remote tab times an open dialog there, as the stuck-prompt check (stuckprompt.go) does for the
@@ -25,6 +28,9 @@ import (
 // prompt 05:30-12:41 and nobody was woken, as that check reads only the Mac's hook log). A tab that cannot be read keeps
 // its prompt's timer; it is a failed look (said after lookMisses in a row: looks.go), never "no prompt". The same look
 // finds a tab that stopped taking input (frozen.go).
+//
+// Until 12-02 only the tabs in ProviderTabsFile were read: AXI moved to ThinkPad axi:lead, nobody added it, and it sat
+// on a permission prompt 23 h and then 9 h 20 min unseen.
 //
 // It also times a remote tab whose last reply asks Crius or the owner (RemoteAsk), as wakewatch's 10-min ask rule does
 // for the Mac's cmux tabs: one ask open promptAfter wakes Crius once, unless the role posted a NEED, NEED-<X> or ASK line
@@ -58,7 +64,17 @@ type RemoteTab struct{ Box, Target string }
 
 func (t RemoteTab) String() string { return t.Box + " " + t.Target }
 
-// ProviderDeps is what the sweep reads and does. Capture gives a tab's screen with dim text (Claude Code's grey
+// BoxTabs is one look at a box's tmux windows: the tabs running Claude, the Claude windows that cannot be looked at
+// (session:window -> why), and why the box could not be listed at all. No tmux server there is no tabs, not an Err.
+type BoxTabs struct {
+	Box  string
+	Tabs []RemoteTab
+	Odd  map[string]error
+	Err  error
+}
+
+// ProviderDeps is what the sweep reads and does. Boxes lists the tmux windows of every box; Tabs gives the extras in
+// ProviderTabsFile, looked at whatever runs there. Capture gives a tab's screen with dim text (Claude Code's grey
 // suggestion in an empty box) taken out. Post puts one line of type typ on Crius's bus. With Dry it sends, posts and
 // saves nothing and only says what it would do. Procs, Claude and SSH are read only to tell Crius how to restart a frozen
 // tab: Procs as in RestartDeps; Claude gives a claude's session file on its box (its path, then its JSON on one line)
@@ -68,6 +84,7 @@ type ProviderDeps struct {
 	Home       string
 	Now        time.Time
 	Threads    func() ([]FailedThread, error)
+	Boxes      func() ([]BoxTabs, error)
 	Tabs       func() ([]RemoteTab, error)
 	Capture    func(RemoteTab) (string, error)
 	Procs      func(RemoteTab) (string, error)
@@ -118,7 +135,9 @@ func ProviderStateFile(home string) string {
 	return filepath.Join(home, "state", "provider-errors.json")
 }
 
-// ProviderTabsFile lists the remote tabs the sweep reads, one "<box> <session:window>" per line ("#" starts a comment).
+// ProviderTabsFile lists extra remote tabs, one "<box> <session:window>" per line ("#" starts a comment). The sweep finds
+// every window running claude by itself; a line here adds one it would not find (claude under another command's name)
+// and makes a listed tab that is gone a failed look.
 func ProviderTabsFile(home string) string { return filepath.Join(home, "provider-tabs.txt") }
 
 var (
@@ -303,12 +322,35 @@ func ProviderErrors(d ProviderDeps) (ProviderReport, error) {
 	prompts := map[string]remotePrompt{} // replaces st.Prompts: a tab read with no dialog open drops its entry
 	asks := map[string]remotePrompt{}    // replaces st.Asks the same way
 	frozen := map[string]frozenLook{}    // replaces st.Frozen the same way: a tab read with nothing unsent drops its entry
-	tabs, err := d.Tabs()
-	if err != nil {
-		cannot("the remote tab list "+ProviderTabsFile(d.Home), err)
-		prompts, asks, frozen = st.Prompts, st.Asks, st.Frozen // no tab was looked at: every timer goes on
+	var tabs []RemoteTab
+	unlisted := map[string]bool{} // boxes whose windows could not be listed
+	odd := map[string]bool{}      // tabs running Claude that could not be looked at
+	boxes, boxErr := d.Boxes()
+	if boxErr != nil {
+		cannot("the list of remote boxes", boxErr)
 	}
+	for _, b := range boxes {
+		tabs = append(tabs, b.Tabs...)
+		if b.Err != nil {
+			cannot("the tmux windows of "+b.Box, b.Err)
+			unlisted[b.Box] = true
+		}
+		for _, what := range slices.Sorted(maps.Keys(b.Odd)) {
+			cannot("tab "+b.Box+" "+what, b.Odd[what])
+			odd[b.Box+" "+what] = true
+		}
+	}
+	extra, extraErr := d.Tabs()
+	if extraErr != nil {
+		cannot("the remote tab list "+ProviderTabsFile(d.Home), extraErr)
+	}
+	tabs = append(tabs, extra...)
+	tried := map[string]bool{}
 	for _, t := range tabs {
+		if tried[t.String()] { // found on its box and listed too
+			continue
+		}
+		tried[t.String()] = true
 		screen, err := d.Capture(t)
 		if err != nil {
 			cannot("tab "+t.String(), err)
@@ -326,10 +368,7 @@ func ProviderErrors(d ProviderDeps) (ProviderReport, error) {
 		rep.Tabs++
 		if prompt, open := openDialog(screen); open {
 			rep.Prompts++
-			p, ok := prompts[t.String()] // a tab listed twice: its first look this sweep stands, so it wakes once
-			if !ok {
-				p = st.Prompts[t.String()]
-			}
+			p := st.Prompts[t.String()]
 			if h := hash(promptKey(prompt)); p.Hash != h {
 				p = remotePrompt{Hash: h, Since: d.Now}
 			}
@@ -355,10 +394,7 @@ func ProviderErrors(d ProviderDeps) (ProviderReport, error) {
 		}
 		if typed, key, ok := Unsent(screen); ok {
 			rep.Unsent++
-			f, seen := frozen[t.String()] // a tab listed twice: its first look this sweep stands
-			if !seen {
-				f = st.Frozen[t.String()]
-			}
+			f := st.Frozen[t.String()]
 			if f.Key != key {
 				f = frozenLook{Key: key, Since: d.Now}
 			}
@@ -380,15 +416,12 @@ func ProviderErrors(d ProviderDeps) (ProviderReport, error) {
 		if !ok {
 			if reply, asking := RemoteAsk(screen); asking {
 				rep.Asks++
-				a, seen := asks[t.String()] // a tab listed twice: its first look this sweep stands, so it wakes once
-				if !seen {
-					a = st.Asks[t.String()]
-				}
+				a := st.Asks[t.String()]
 				ask := askLine(reply)
 				if h := hash(askKey(reply, ask)); a.Hash != h {
 					a = remotePrompt{Hash: h, Since: d.Now}
 				}
-				if age := d.Now.Sub(a.Since); !seen && age >= promptAfter && !a.Said {
+				if age := d.Now.Sub(a.Since); age >= promptAfter && !a.Said {
 					// a bus line that holds the ask is looked at again each sweep: once Crius answers it there, a tab
 					// still on the same ask wakes Crius (a bus line does not wake a tab)
 					if text, quiet := askAlert(d.Home, t, screen, ask, a.Since, d.Now); quiet != "" {
@@ -397,7 +430,7 @@ func ProviderErrors(d ProviderDeps) (ProviderReport, error) {
 						say("ALERT", text)
 						a.Said = true
 					}
-				} else if d.Dry && !seen {
+				} else if d.Dry {
 					heard := fmt.Sprintf("Crius hears at %d min", int(promptAfter.Minutes()))
 					if a.Said {
 						heard = "Crius was told or the bus has it"
@@ -418,6 +451,15 @@ func ProviderErrors(d ProviderDeps) (ProviderReport, error) {
 			return d.SendTab(t, TabText)
 		})
 	}
+
+	// a tab that could not be looked at, or that a list which could not be read may name: its timers go on
+	unseen := func(tab string) bool {
+		box, _, _ := strings.Cut(tab, " ")
+		return !tried[tab] && (boxErr != nil || extraErr != nil || unlisted[box] || odd[tab])
+	}
+	keepUnseen(prompts, st.Prompts, unseen)
+	keepUnseen(asks, st.Asks, unseen)
+	keepUnseen(frozen, st.Frozen, unseen)
 
 	for what := range st.Failing { // looked at fine this time: a new failure is said once it fails twice in a row again
 		if !looked[what] {
@@ -445,6 +487,15 @@ func ProviderErrors(d ProviderDeps) (ProviderReport, error) {
 		}
 	}
 	return rep, errors.Join(errs...)
+}
+
+// keepUnseen copies to next each entry of last whose tab was not looked at.
+func keepUnseen[T any](next, last map[string]T, unseen func(tab string) bool) {
+	for tab, v := range last {
+		if unseen(tab) {
+			next[tab] = v
+		}
+	}
 }
 
 // loadProvider reads the state; one it cannot read gives an empty state and the error.
