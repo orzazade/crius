@@ -16,6 +16,7 @@ import (
 	"github.com/orzazade/crius/internal/launch"
 	"github.com/orzazade/crius/internal/quota"
 	"github.com/orzazade/crius/internal/sessionstate"
+	"github.com/orzazade/crius/internal/wakewatch"
 )
 
 // proc is one line of ps: a process, its parent and its command.
@@ -36,6 +37,7 @@ type mover struct {
 	want   string                                                                         // -account: "max" or a row's name
 	tries  int                                                                            // reads of the old Claude while it exits
 	wait   time.Duration
+	t3     t3Mover // the move of a role that runs as a T3 Code thread
 }
 
 // turnCap is how long a move waits for a turn that started after /exit was typed.
@@ -48,6 +50,12 @@ var shells = map[string]bool{"zsh": true, "bash": true, "sh": true}
 // runs, or that runs a background job other than its bus waiter (team-wait.sh, re-armed by the resume prompt), is left
 // alone: the caller moves it at its next turn boundary. The new Claude must run in the picked folder.
 func (m mover) move(project, role string) (string, error) {
+	if host, id, err := wakewatch.RemoteRole(m.home, project, role); err != nil {
+		return "", fmt.Errorf("%s %s: %w: nothing moved", project, role, err)
+	} else if host != "" {
+		return "", fmt.Errorf("%s %s runs as T3 thread %s on %s: -move reads only this Mac's T3 settings, so it cannot tell "+
+			"which provider instance there runs which account; nothing moved", project, role, id, host)
+	}
 	r, err := sessionstate.ReadRole(filepath.Join(m.home, "roles"), project, role)
 	if errors.Is(err, fs.ErrNotExist) {
 		err = unfiled(m.home, project, role, "move", err)
@@ -58,7 +66,7 @@ func (m mover) move(project, role string) (string, error) {
 	if th, err := launch.RoleThread(m.home, project, role, r); err != nil {
 		return "", err
 	} else if th != "" {
-		return "", fmt.Errorf("%s %s runs in T3 thread %s: %w", project, role, th, launch.ErrT3Move)
+		return m.t3.move(project, role, m.want, r, th, m.pick)
 	}
 	as, err := quota.LoadAccounts(m.home)
 	if err != nil {

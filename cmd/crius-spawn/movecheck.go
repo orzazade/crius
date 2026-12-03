@@ -94,21 +94,7 @@ func moveCheck(home string, in io.Reader) string {
 	if instance != "" && sel.Instance == instance {
 		return "" // the same provider instance: nothing restarts
 	}
-	var busy []string
-	if th.Active {
-		busy = append(busy, "a run is open (activeRunId)")
-	} else if th.Status == "running" {
-		busy = append(busy, "its status is running")
-	}
-	if th.Pending > 0 {
-		busy = append(busy, fmt.Sprintf("%d open request(s) wait on someone", th.Pending))
-	}
-	if th.Unanswered && !th.Active {
-		busy = append(busy, "a message after its last reply waits for a turn")
-	}
-	if newestMark(th.LastReply) == "⏳" {
-		busy = append(busy, "its last reply ends on ⏳ (its own background job runs)")
-	}
+	busy := threadBusy(th)
 	if len(busy) == 0 {
 		return ""
 	}
@@ -124,6 +110,28 @@ func moveCheck(home string, in io.Reader) string {
 	return deny(fmt.Sprintf("T3 thread %s is busy: %s. Moving it from provider instance %q to %s restarts its provider "+
 		"session and kills its running background shells. %s Move it at a READY-RESTART, or once no run is open and its "+
 		"last reply names no running job (ends on ✅ or ❓).", id, strings.Join(busy, "; "), instance, to, tail))
+}
+
+// threadBusy names what makes a thread busy for a change of its provider instance, none when it is idle: an open run,
+// an open request, a message after its last reply that waits for a turn, or a last reply whose newest status emoji is
+// ⏳ (RULES §3.5: its own background job runs).
+func threadBusy(th wakewatch.T3Thread) []string {
+	var busy []string
+	if th.Active {
+		busy = append(busy, "a run is open (activeRunId)")
+	} else if th.Status == "running" {
+		busy = append(busy, "its status is running")
+	}
+	if th.Pending > 0 {
+		busy = append(busy, fmt.Sprintf("%d open request(s) wait on someone", th.Pending))
+	}
+	if th.Unanswered && !th.Active {
+		busy = append(busy, "a message after its last reply waits for a turn")
+	}
+	if newestMark(th.LastReply) == "⏳" {
+		busy = append(busy, "its last reply ends on ⏳ (its own background job runs)")
+	}
+	return busy
 }
 
 // showThread reads a thread with `t3 thread show --json`: the t3 in the Crius bin folder when there is one (nvm keeps
@@ -147,10 +155,25 @@ func showThread(home, id string) (wakewatch.T3Thread, string, []t3Job, error) {
 		said, _, _ := strings.Cut(strings.TrimSpace(stderr.String()+"\n"+stdout.String()), "\n")
 		return wakewatch.T3Thread{}, "", nil, fmt.Errorf("t3 thread show: %v: %s", err, said)
 	}
+	s, err := parseShow(stdout.Bytes())
+	return s.th, s.instance, s.jobs, err
+}
+
+// shown is what parseShow reads from `t3 thread show --json`: the thread, its provider instance and model ("" when t3
+// names none), and the background jobs it lists.
+type shown struct {
+	th              wakewatch.T3Thread
+	instance, model string
+	jobs            []t3Job
+}
+
+// parseShow reads what `t3 thread show --json` printed; no thread in it is an error.
+func parseShow(b []byte) (shown, error) {
 	var v struct {
 		Thread *struct {
 			Status      string  `json:"status"`
 			Instance    string  `json:"providerInstanceId"`
+			Model       string  `json:"model"`
 			ActiveRunID *string `json:"activeRunId"`
 			Pending     int     `json:"pendingRequestCount"`
 			Background  []struct {
@@ -165,12 +188,12 @@ func showThread(home, id string) (wakewatch.T3Thread, string, []t3Job, error) {
 			Text string `json:"text"`
 		} `json:"messages"`
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &v); err != nil || v.Thread == nil {
-		return wakewatch.T3Thread{}, "", nil, fmt.Errorf("t3 thread show printed no thread JSON: %.80q", stdout.String())
+	if err := json.Unmarshal(b, &v); err != nil || v.Thread == nil {
+		return shown{}, fmt.Errorf("t3 thread show printed no thread JSON: %.80q", b)
 	}
 	th := wakewatch.T3Thread{Status: v.Thread.Status, Pending: v.Thread.Pending,
 		Active: v.Thread.ActiveRunID != nil && *v.Thread.ActiveRunID != ""}
-	var jobs []t3Job // -fresh waits for these; the move check does not read them
+	var jobs []t3Job // -fresh and -move wait for these; the move check does not read them
 	for _, bg := range v.Thread.Background {
 		jobs = append(jobs, t3Job{ID: bg.TaskID, Kind: bg.Kind, Child: bg.Child, What: bg.Description})
 	}
@@ -181,7 +204,7 @@ func showThread(home, id string) (wakewatch.T3Thread, string, []t3Job, error) {
 		}
 		th.Unanswered = th.Unanswered || v.Messages[i].Role == "user"
 	}
-	return th, v.Thread.Instance, jobs, nil
+	return shown{th: th, instance: v.Thread.Instance, model: v.Thread.Model, jobs: jobs}, nil
 }
 
 // newestMark gives the newest of ❓, ✅ and ⏳ in text, "" when it has none.

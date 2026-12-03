@@ -571,6 +571,26 @@ func RemoteThreadsFile(home string) string { return filepath.Join(home, "state",
 // remoteRole is one line of RemoteThreadsFile: a role whose thread runs on another machine.
 type remoteRole struct{ project, role, host, id string }
 
+// RemoteRole is the machine and thread RemoteThreadsFile names for project:role, "" when it names none. A line the file
+// cannot use that names the role is an error: the role may run there.
+func RemoteRole(home, project, role string) (host, id string, err error) {
+	roles, bad, err := remoteThreads(home)
+	if err != nil {
+		return "", "", err
+	}
+	for _, r := range roles {
+		if strings.EqualFold(r.project, project) && strings.EqualFold(r.role, role) {
+			return r.host, r.id, nil
+		}
+	}
+	for _, b := range bad {
+		if strings.Contains(strings.ToLower(b), strings.ToLower(project+":"+role)) {
+			return "", "", fmt.Errorf("%s names %s:%s on a line it cannot use: %s", RemoteThreadsFile(home), project, role, b)
+		}
+	}
+	return "", "", nil
+}
+
 // threadID is a T3 Code thread id that goes into a remote shell line as it is (mcp:0ea2a85e-…).
 var threadID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:._-]*$`)
 

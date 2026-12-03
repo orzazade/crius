@@ -184,8 +184,8 @@ func ResumeT3(thread string, t T3) error {
 	return err
 }
 
-// T3Instances reads T3 Code's settings.json (path) and gives its Claude provider instances: id -> the config folder
-// each runs in, ~ expanded.
+// T3Instances reads T3 Code's settings.json (path) and gives its enabled Claude provider instances: id -> the config
+// folder each runs in, ~ expanded. One turned off ("enabled": false; T3 keeps max2's) runs no thread.
 func T3Instances(path string) (map[string]string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -193,8 +193,9 @@ func T3Instances(path string) (map[string]string, error) {
 	}
 	var v struct {
 		Instances map[string]struct {
-			Driver string `json:"driver"`
-			Config struct {
+			Driver  string `json:"driver"`
+			Enabled *bool  `json:"enabled"`
+			Config  struct {
 				Home string `json:"homePath"`
 			} `json:"config"`
 		} `json:"providerInstances"`
@@ -204,7 +205,7 @@ func T3Instances(path string) (map[string]string, error) {
 	}
 	out := map[string]string{}
 	for id, in := range v.Instances {
-		if in.Driver != "claudeAgent" || in.Config.Home == "" {
+		if in.Driver != "claudeAgent" || in.Config.Home == "" || in.Enabled != nil && !*in.Enabled {
 			continue
 		}
 		home := in.Config.Home
@@ -353,14 +354,6 @@ func RoleThread(home, project, role string, r sessionstate.State) (string, error
 	}
 	return wakewatch.NewestThread(home, project, role, r, states), nil
 }
-
-// ErrT3Move says why a role in a T3 thread is not moved (owner 10-30: a move keeps the same session, with its full
-// context). T3 changes a thread's account by changing its provider instance (its t3_thread_configure tool; the t3 CLI
-// has no command for it), and that starts a new Claude session that gets only a summary of the thread: seen 11-18,
-// AXI api-split went from session 0f892d3e on max3 to 6c5ae86a on max2, which opens with "Context handoff
-// (full_thread_summary)".
-var ErrT3Move = errors.New("T3 cannot move a thread to another account as the same session: a change of its provider " +
-	"instance starts a new Claude session that gets only a summary of the thread; nothing moved")
 
 // StartLimit bounds RunT3's whole start-up check: the thread start, a run or reply on the right instance, and
 // crius-hook filing its Claude session. 11-21 fresh T3 threads wrote their first transcript line 5-7 s after T3 made

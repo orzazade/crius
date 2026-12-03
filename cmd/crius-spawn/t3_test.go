@@ -56,26 +56,6 @@ func TestResumeOfAT3RoleSendsItsThreadTheResumePrompt(t *testing.T) {
 	}
 }
 
-// Owner 10-30: a move keeps the same session. T3 cannot: a change of a thread's provider instance starts a new Claude
-// session that gets only a summary of the thread (11-18: AXI api-split). So a move of a T3 role is refused, plainly,
-// before any account is picked or anything is typed.
-func TestAMoveOfAT3RoleIsRefused(t *testing.T) {
-	x := newMoveRig(t)
-	picked := false
-	x.m.pick = func(project, want, config string) (string, string, error) { picked = true; return "max2", x.m2, nil }
-	s := sessionstate.State{SessionID: x.id, Cwd: "/w/team/wt", Project: "team", Role: "dev", Config: x.m1, Thread: "mcp:th-1"}
-	if err := sessionstate.WriteRole(filepath.Join(x.home, "roles"), s, true); err != nil {
-		t.Fatal(err)
-	}
-	_, err := x.m.move("team", "dev")
-	if err == nil || !strings.Contains(err.Error(), "team dev runs in T3 thread mcp:th-1: T3 cannot move a thread to another account as the same session") {
-		t.Errorf("err %v", err)
-	}
-	if picked || x.typed != nil || x.resumed != nil {
-		t.Errorf("acted anyway: picked %v, typed %q, resumed %q", picked, x.typed, x.resumed)
-	}
-}
-
 // A resume T3 refuses (here an archived thread) leaves a role closed on purpose closed (demo 11-19: it was opened).
 func TestARefusedT3ResumeLeavesTheRoleClosed(t *testing.T) {
 	home := t.TempDir()

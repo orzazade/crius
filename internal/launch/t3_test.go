@@ -305,13 +305,14 @@ func TestResumeT3SendsTheResumePromptToItsThread(t *testing.T) {
 	}
 }
 
-// T3's provider instances come from its settings.json: only Claude ones, each with the config folder it runs in.
+// T3's provider instances come from its settings.json: only enabled Claude ones, each with the config folder it runs in.
 func TestT3InstancesReadsTheClaudeInstances(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	p := filepath.Join(t.TempDir(), "settings.json")
 	if err := os.WriteFile(p, []byte(`{"providerInstances":{
 		"claudeAgent":{"driver":"claudeAgent","config":{"homePath":"~/.claude"}},
 		"claude-max2":{"driver":"claudeAgent","config":{"homePath":"/abs/.claude-max2-personal"}},
+		"claude-off":{"driver":"claudeAgent","enabled":false,"config":{"homePath":"/abs/.claude-off"}},
 		"codex":{"driver":"codex","config":{"homePath":"~/.codex"}}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}

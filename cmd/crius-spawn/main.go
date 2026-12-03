@@ -29,7 +29,10 @@
 // T3 provider instance that runs in that account's folder, titled "<project> · <role>", with the tag line before the
 // first prompt; it prints the thread, its Claude session and its account, and fails loudly when the thread starts no
 // work or crius-hook files no session for it. -resume of a role whose session runs in a thread sends it the resume
-// prompt there; -move of one is refused (launch.ErrT3Move: T3 cannot keep the session across accounts).
+// prompt there. -move of one switches that same thread to the T3 provider instance that runs in the account's folder
+// (t3Mover): at once when it is idle, else after one bus line asking the role to end its turn and a wait for idle
+// (t3MoveLimit); it reads the switch back, files the role on the new folder and tells it to continue. The t3 CLI has no
+// command for the switch itself, so -move stops at it and names the T3 tool call to make; run again, it finishes the move.
 //
 // With -fresh it replaces a role's session that runs in a T3 thread with a new one (11-20: -close leaves the old claude
 // running, so the next spawn made two live sessions for axi qa-2): it waits for the thread's turn boundary (no run
@@ -142,6 +145,9 @@ func main() {
 			os.Exit(2)
 		}
 		m := mover{home: store.Home(), want: *account, tries: 60, wait: time.Second, procs: psProcs, cmux: runCmux,
+			t3: t3Mover{home: store.Home(), cli: runT3, instances: t3Instances, switchTo: noSwitch, log: os.Stderr,
+				now: time.Now, sleep: time.Sleep, wait: 5 * time.Second, limit: t3MoveLimit,
+				post: func(project, role, text string) error { return postAsk(store.Home(), project, role, text) }},
 			pick: func(project, want, config string) (string, string, error) {
 				name, dir, why, err := ingest.PickMove(store.Home(), project, want, config)
 				if why != "" {
