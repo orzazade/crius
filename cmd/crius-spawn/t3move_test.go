@@ -30,6 +30,8 @@ type t3MoveRig struct {
 	posts        []string
 	switches     []string // thread instance model of each switch
 	sid, after   string   // the role's session, and the one the thread runs once told ("" files none)
+	afterIn      string   // the folder the told turn runs in (default m1)
+	lateEnd      bool     // the old session logs an event after the told moment (its SessionEnd)
 	toldAt       time.Time
 	clock        time.Time
 	said         strings.Builder
@@ -84,9 +86,22 @@ func newT3MoveRig(t *testing.T) *t3MoveRig {
 				return nil
 			},
 			sessions: func() ([]sessionstate.State, error) {
-				ss := []sessionstate.State{{SessionID: x.sid, Thread: "mcp:th-1", Time: x.clock.Add(-time.Hour)}}
+				old := sessionstate.State{SessionID: x.sid, Thread: "mcp:th-1", Config: x.m3, Time: x.clock.Add(-time.Hour),
+					PromptTime: x.clock.Add(-time.Hour)}
+				if x.lateEnd && !x.toldAt.IsZero() { // the old session's own SessionEnd, stamped after the told moment
+					old.Time = x.toldAt.Add(100 * time.Millisecond)
+				}
+				ss := []sessionstate.State{old}
 				if !x.toldAt.IsZero() && x.after != "" {
-					ss = append(ss, sessionstate.State{SessionID: x.after, Thread: "mcp:th-1", Time: x.toldAt.Add(time.Second)})
+					in := x.afterIn
+					if in == "" {
+						in = x.m1
+					}
+					at := x.toldAt.Add(time.Second)
+					if x.lateEnd { // the fresh session's first prompt comes later still: newest by Time is the old one
+						at = x.toldAt.Add(50 * time.Millisecond)
+					}
+					ss = append(ss, sessionstate.State{SessionID: x.after, Thread: "mcp:th-1", Config: in, Time: at, PromptTime: at})
 				}
 				return ss, nil
 			},
@@ -446,6 +461,28 @@ func TestAfterTheSwitchTheSameClaudeSessionMustRunTheThread(t *testing.T) {
 				t.Errorf("sent %q, filed %s", x.sent, x.filed(t))
 			}
 		})
+	}
+}
+
+// Review of c41d18c P2-a: crius-hook stamps every event of a session, its SessionEnd too, so a late event of the old
+// session after the told moment is not the told turn. Only a prompt submitted at or after it counts: here the fresh
+// session's, which must be named.
+func TestALateEventOfTheOldSessionIsNotTheToldTurn(t *testing.T) {
+	x := newT3MoveRig(t)
+	x.after, x.lateEnd = "9a8b7c6d-0000-4000-8000-000000000009", true
+	_, err := x.mv.move("team", "dev")
+	if err == nil || !strings.Contains(err.Error(), "runs a new Claude session 9a8b7c6d-0000-4000-8000-000000000009") {
+		t.Errorf("err %v, want the fresh session named", err)
+	}
+}
+
+// The told turn must run in the new account's folder: one that ran in another folder is loud, naming both.
+func TestTheToldTurnMustRunInTheNewFolder(t *testing.T) {
+	x := newT3MoveRig(t)
+	x.afterIn = x.m3
+	_, err := x.mv.move("team", "dev")
+	if err == nil || !strings.Contains(err.Error(), "its next turn ran in "+x.m3+", not "+x.m1) {
+		t.Errorf("err %v", err)
 	}
 }
 

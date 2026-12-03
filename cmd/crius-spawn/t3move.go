@@ -66,9 +66,6 @@ func (m t3Mover) move(project, role, want string, r sessionstate.State, thread s
 	if err != nil {
 		return "", fmt.Errorf("%s %s: %w; nothing moved", project, role, err)
 	}
-	if sh.model == "" {
-		return "", fmt.Errorf("%s %s: `t3 thread show %s` prints no model, so the switch cannot keep it; nothing moved", project, role, thread)
-	}
 	all, err := m.instances()
 	if err != nil {
 		return "", fmt.Errorf("%s %s: T3 provider instances: %w; nothing moved", project, role, err)
@@ -113,14 +110,18 @@ func (m t3Mover) move(project, role, want string, r sessionstate.State, thread s
 		}
 		return m.finish(to)
 	}
+	if sh.model == "" {
+		return "", fmt.Errorf("%s %s: `t3 thread show %s` prints no model, so the switch cannot keep it; nothing moved", project, role, thread)
+	}
 	if err := m.idle(to); err != nil {
 		return "", err
 	}
 	if err := m.switchTo(thread, inst, sh.model); err != nil {
 		if errors.Is(err, errNoSwitch) {
 			return "", fmt.Errorf("%s %s: T3 thread %s is idle, but %w; nothing moved. Switch it now with T3's tool: "+
-				`t3_thread_configure threadId=%s modelSelection={"instanceId":%q,"model":%q}, then run `+
-				"crius-spawn -move -account %s %s %s again: it reads the switch back, files the role on %s and tells it to continue",
+				`t3_thread_configure threadId=%s modelSelection={"instanceId":%q,"model":%q}, then, sending nothing to the thread `+
+				"in between, run crius-spawn -move -account %s %s %s again: it reads the switch back, files the role on %s, tells it "+
+				"to continue and checks that the same Claude session takes that turn",
 				project, role, thread, err, thread, inst, sh.model, acct, project, role, dir)
 		}
 		return "", fmt.Errorf("%s %s: switching T3 thread %s to provider instance %s failed: %w; look at `t3 thread show %s` before "+
@@ -180,8 +181,11 @@ func (m t3Mover) finish(t move3) (string, error) {
 		"same Claude session %s", t.project, t.role, t.thread, t.from, t.acct, t.was, t.inst, sh.model, t.dir, msg, sid), nil
 }
 
-// nextSession waits, up to m.settle, for crius-hook to file a turn of the thread at or after told, and gives the Claude
-// session that runs it. None seen is an error: whether the session was kept is then unknown.
+// nextSession waits, up to m.settle, for crius-hook to file the turn the told message starts: a prompt of the thread
+// submitted at or after told (PromptTime; every other event of a session, its SessionEnd too, moves only Time, so a
+// late event of the old session is not it), and gives the Claude session that runs it. It must run in t.dir, the new
+// account's folder. None seen is an error: whether the session was kept is then unknown. (The prompt's hash cannot
+// name it: T3 hands Claude more than the message, 12-04.)
 func (m t3Mover) nextSession(t move3, told time.Time) (string, error) {
 	start := m.now()
 	for {
@@ -191,11 +195,15 @@ func (m t3Mover) nextSession(t move3, told time.Time) (string, error) {
 		}
 		var newest sessionstate.State
 		for _, s := range ss {
-			if s.Thread == t.thread && !s.Time.Before(told) && (newest.SessionID == "" || s.Time.After(newest.Time)) {
+			if s.Thread == t.thread && !s.PromptTime.Before(told) && (newest.SessionID == "" || s.PromptTime.After(newest.PromptTime)) {
 				newest = s
 			}
 		}
 		if newest.SessionID != "" {
+			if samePath(newest.Config) != samePath(t.dir) {
+				return "", fmt.Errorf("its next turn ran in %s, not %s (Claude session %s): look at the thread and T3 Code's settings",
+					newest.Config, t.dir, newest.SessionID)
+			}
 			return newest.SessionID, nil
 		}
 		now := m.now()
