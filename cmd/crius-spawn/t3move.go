@@ -181,11 +181,11 @@ func (m t3Mover) finish(t move3) (string, error) {
 		"same Claude session %s", t.project, t.role, t.thread, t.from, t.acct, t.was, t.inst, sh.model, t.dir, msg, sid), nil
 }
 
-// nextSession waits, up to m.settle, for crius-hook to file the turn the told message starts: a prompt of the thread
-// submitted at or after told (PromptTime; every other event of a session, its SessionEnd too, moves only Time, so a
-// late event of the old session is not it), and gives the Claude session that runs it. It must run in t.dir, the new
-// account's folder. None seen is an error: whether the session was kept is then unknown. (The prompt's hash cannot
-// name it: T3 hands Claude more than the message, 12-04.)
+// nextSession waits, up to m.settle, for crius-hook to file the turn the told message starts: the earliest prompt of
+// the thread submitted at or after told (PromptTime; every other event of a session, its SessionEnd too, moves only
+// Time, so a late event of the old session is not it), and gives the Claude session that runs it. It must run in
+// t.dir, the new account's folder. None seen, or one still in another folder at the limit, is an error. (The prompt's
+// hash cannot name it: T3 hands Claude more than the message, 12-04.)
 func (m t3Mover) nextSession(t move3, told time.Time) (string, error) {
 	start := m.now()
 	for {
@@ -193,21 +193,23 @@ func (m t3Mover) nextSession(t move3, told time.Time) (string, error) {
 		if err != nil && !errors.Is(err, sessionstate.ErrDamaged) { // one damaged file names no thread; the others still do
 			return "", fmt.Errorf("crius-hook's session records cannot be read (%v): cannot tell whether it kept Claude session %s", err, t.id)
 		}
-		var newest sessionstate.State
+		// the earliest prompt after the tell: a `claude -p` the turn runs is filed under the thread too, later
+		var first sessionstate.State
 		for _, s := range ss {
-			if s.Thread == t.thread && !s.PromptTime.Before(told) && (newest.SessionID == "" || s.PromptTime.After(newest.PromptTime)) {
-				newest = s
+			if s.Thread == t.thread && !s.PromptTime.Before(told) && (first.SessionID == "" || s.PromptTime.Before(first.PromptTime)) {
+				first = s
 			}
 		}
-		if newest.SessionID != "" {
-			if samePath(newest.Config) != samePath(t.dir) {
-				return "", fmt.Errorf("its next turn ran in %s, not %s (Claude session %s): look at the thread and T3 Code's settings",
-					newest.Config, t.dir, newest.SessionID)
-			}
-			return newest.SessionID, nil
+		// its folder is read again until the limit: the old process's late event may still show its folder
+		if first.SessionID != "" && samePath(first.Config) == samePath(t.dir) {
+			return first.SessionID, nil
 		}
 		now := m.now()
 		if !now.Before(start.Add(m.settle)) {
+			if first.SessionID != "" {
+				return "", fmt.Errorf("its next turn ran in %s, not %s (Claude session %s): look at the thread and T3 Code's settings",
+					first.Config, t.dir, first.SessionID)
+			}
 			return "", fmt.Errorf("no turn of T3 thread %s was filed by crius-hook in %s: cannot tell whether it kept Claude session %s; "+
 				"look at the thread", t.thread, m.settle, t.id)
 		}

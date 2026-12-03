@@ -32,6 +32,9 @@ type t3MoveRig struct {
 	sid, after   string   // the role's session, and the one the thread runs once told ("" files none)
 	afterIn      string   // the folder the told turn runs in (default m1)
 	lateEnd      bool     // the old session logs an event after the told moment (its SessionEnd)
+	child        bool     // the told turn runs a `claude -p`, filed under the thread
+	staleReads   int      // reads of the session records on which the told turn's record still shows the old folder
+	sessionReads int
 	toldAt       time.Time
 	clock        time.Time
 	said         strings.Builder
@@ -101,7 +104,15 @@ func newT3MoveRig(t *testing.T) *t3MoveRig {
 					if x.lateEnd { // the fresh session's first prompt comes later still: newest by Time is the old one
 						at = x.toldAt.Add(50 * time.Millisecond)
 					}
+					x.sessionReads++
+					if x.staleReads >= x.sessionReads { // the old process's late event still shows its folder
+						in = x.m3
+					}
 					ss = append(ss, sessionstate.State{SessionID: x.after, Thread: "mcp:th-1", Config: in, Time: at, PromptTime: at})
+					if x.child { // a `claude -p` the told turn ran: filed under the thread, its prompt after the turn's
+						ss = append(ss, sessionstate.State{SessionID: "c0c0c0c0-0000-4000-8000-00000000000c", Thread: "mcp:th-1",
+							Config: x.m3, Time: at.Add(2 * time.Second), PromptTime: at.Add(2 * time.Second)})
+					}
 				}
 				return ss, nil
 			},
@@ -476,12 +487,29 @@ func TestALateEventOfTheOldSessionIsNotTheToldTurn(t *testing.T) {
 	}
 }
 
-// The told turn must run in the new account's folder: one that ran in another folder is loud, naming both.
+// The told turn must run in the new account's folder: one that ran in another folder is loud, naming both. A record
+// that shows the old folder for a while (the old process's late event wrote it; review of b748475 P3-2) is read again
+// until the limit.
 func TestTheToldTurnMustRunInTheNewFolder(t *testing.T) {
 	x := newT3MoveRig(t)
 	x.afterIn = x.m3
 	_, err := x.mv.move("team", "dev")
 	if err == nil || !strings.Contains(err.Error(), "its next turn ran in "+x.m3+", not "+x.m1) {
+		t.Errorf("err %v", err)
+	}
+	x = newT3MoveRig(t)
+	x.staleReads = 2
+	if _, err := x.mv.move("team", "dev"); err != nil {
+		t.Errorf("a record that shows the new folder on its third read: err %v", err)
+	}
+}
+
+// A `claude -p` the told turn starts is filed under the thread too, with a later prompt: the told turn is the earliest
+// prompt after the tell, not the newest (review of b748475 P3-1).
+func TestAChildClaudeOfTheToldTurnIsNotTheToldTurn(t *testing.T) {
+	x := newT3MoveRig(t)
+	x.child = true
+	if _, err := x.mv.move("team", "dev"); err != nil {
 		t.Errorf("err %v", err)
 	}
 }
