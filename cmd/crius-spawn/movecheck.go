@@ -125,7 +125,7 @@ func threadBusy(th wakewatch.T3Thread) []string {
 	if th.Pending > 0 {
 		busy = append(busy, fmt.Sprintf("%d open request(s) wait on someone", th.Pending))
 	}
-	if th.Unanswered && !th.Active {
+	if th.Unanswered && !th.Active && !wakewatch.RunBroke(th.Status) { // a failed run left it: no turn comes for it
 		busy = append(busy, "a message after its last reply waits for a turn")
 	}
 	if newestMark(th.LastReply) == "⏳" {

@@ -12,8 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/orzazade/crius/internal/launch"
 	"github.com/orzazade/crius/internal/quota"
 	"github.com/orzazade/crius/internal/sessionstate"
+	"github.com/orzazade/crius/internal/t3cli"
 )
 
 // t3Mover is -move of a role that runs as a T3 Code thread: the same thread is switched to the T3 provider instance
@@ -22,20 +24,26 @@ import (
 // switches. Both folders write to one projects/ folder, and the pick keeps to folders that write where the thread's
 // current folder does (11-18: AXI api-split, switched to instance claude-max2, whose folder ~/.claude-max2-personal is
 // another persona's, opened a new session with "Context handoff (full_thread_summary)"; likely that cause, not proven).
-// The move never starts a thread, never asks for a fresh context and never interrupts a run:
-// a busy thread gets one bus line and is switched only once it is idle.
+// So the move checks it: after the switch, the thread's next turn must run the same Claude session. The move never
+// starts a thread, never asks for a fresh context and never interrupts a run: a busy thread gets one bus line and is
+// switched only once it is idle.
 type t3Mover struct {
 	home      string
 	cli       func(stdin string, args ...string) (string, error) // runs t3 (runT3)
-	instances func() (map[string]string, error)                  // T3's enabled Claude instances: id -> config folder
+	instances func() (map[string]launch.T3Instance, error)       // T3's Claude instances by id, turned off ones too
 	post      func(project, role, text string) error             // posts one bus line asking project:role to act
 	// switchTo changes the thread's provider instance, keeping its model. The t3 CLI has no command for it (t3 v0.1.11:
 	// thread list, start, send, show); T3's MCP tool t3_thread_configure does it. noSwitch stands in until one exists.
-	switchTo    func(thread, instance, model string) error
-	log         io.Writer           // where the wait says what it waits on
-	now         func() time.Time    // the clock the wait's limit is read on
-	sleep       func(time.Duration) // the pause between two reads of the thread
-	wait, limit time.Duration
+	switchTo func(thread, instance, model string) error
+	// tell hands the role its message and proves it arrived (t3cli.Deliver): an error wraps t3cli.ErrNotSent when t3
+	// refused it, else it may have gone.
+	tell     func(thread, text string) error
+	sessions func() ([]sessionstate.State, error) // crius-hook's session records, which name the thread each runs in
+	log      io.Writer                            // where the waits say what they wait on
+	now      func() time.Time                     // the clock the limits are read on
+	sleep    func(time.Duration)                  // the pause between two reads
+	// wait is the pause between two reads; limit bounds the wait for idle, settle the wait for the told turn's session
+	wait, limit, settle time.Duration
 }
 
 // t3MoveLimit bounds the wait for a busy thread to go idle: under the 10 min a caller's shell command may run, so its
@@ -51,12 +59,15 @@ func noSwitch(thread, instance, model string) error { return errNoSwitch }
 // move moves the role's thread to the account want names ("" or "max": the rule's pick), on the provider instance that
 // runs in that account's folder, one of the persona the thread's current folder belongs to. A thread already on that
 // instance, whose role is still filed on another folder, was switched outside crius-spawn: the move is finished (read
-// back, filed, told). Every refusal names what held it and says nothing moved.
+// back, filed, told, session checked). Every refusal before the switch names what held it and says nothing moved.
 func (m t3Mover) move(project, role, want string, r sessionstate.State, thread string,
 	pick func(project, want, config string) (string, string, error)) (string, error) {
 	sh, err := m.show(thread)
 	if err != nil {
 		return "", fmt.Errorf("%s %s: %w; nothing moved", project, role, err)
+	}
+	if sh.model == "" {
+		return "", fmt.Errorf("%s %s: `t3 thread show %s` prints no model, so the switch cannot keep it; nothing moved", project, role, thread)
 	}
 	all, err := m.instances()
 	if err != nil {
@@ -64,21 +75,21 @@ func (m t3Mover) move(project, role, want string, r sessionstate.State, thread s
 	}
 	cur, ok := all[sh.instance]
 	if !ok {
-		return "", fmt.Errorf("%s %s: T3 thread %s runs on provider instance %q, which T3's settings list as no enabled Claude "+
+		return "", fmt.Errorf("%s %s: T3 thread %s runs on provider instance %q, which T3's settings list as no Claude "+
 			"instance, so its account is unknown; nothing moved", project, role, thread, sh.instance)
 	}
 	as, err := quota.LoadAccounts(m.home)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%s %s: %w; nothing moved", project, role, err)
 	}
 	from := "an account no row lists"
-	if a := as.Dir(cur); a != nil {
+	if a := as.Dir(cur.Home); a != nil {
 		from = a.Name
 	}
 	if want == "" {
 		want = "max"
 	}
-	acct, dir, err := pick(project, want, cur)
+	acct, dir, err := pick(project, want, cur.Home)
 	if err != nil {
 		return "", fmt.Errorf("%s %s: %w; nothing moved", project, role, err)
 	}
@@ -118,15 +129,17 @@ func (m t3Mover) move(project, role, want string, r sessionstate.State, thread s
 	return m.finish(to)
 }
 
-// move3 is one move of a role's thread: from account from on instance was, to account acct on instance inst (folder dir).
+// move3 is one move of a role's thread: from account from on instance was, to account acct on instance inst (folder
+// dir), the role's session id being id.
 type move3 struct {
 	project, role, id, thread string
 	from, acct, dir           string
 	was, inst, model          string
 }
 
-// finish reads the thread back on the new instance with its model kept, files the role on the new folder, then tells
-// the role it moved. A read-back that does not match fails loudly, and the role is neither filed nor told.
+// finish reads the thread back on the new instance with its model kept, files the role on the new folder, tells the
+// role it moved, and checks that the turn this starts runs the same Claude session. A read-back that does not match
+// fails loudly, and the role is neither filed nor told.
 func (m t3Mover) finish(t move3) (string, error) {
 	sh, err := m.show(t.thread)
 	if err != nil {
@@ -137,7 +150,7 @@ func (m t3Mover) finish(t move3) (string, error) {
 		return "", fmt.Errorf("%s %s: T3 thread %s runs on provider instance %q after the switch, not %q: not moved; the role is "+
 			"neither filed on %s nor told", t.project, t.role, t.thread, sh.instance, t.inst, t.dir)
 	}
-	if t.model != "" && sh.model != t.model {
+	if sh.model != t.model {
 		return "", fmt.Errorf("%s %s: T3 thread %s is on %s now, but runs model %q, not %q: the role is neither filed on %s nor told",
 			t.project, t.role, t.thread, t.inst, sh.model, t.model, t.dir)
 	}
@@ -145,12 +158,53 @@ func (m t3Mover) finish(t move3) (string, error) {
 		return "", fmt.Errorf("%s %s: T3 thread %s runs on %s now, but %w; the role is not told", t.project, t.role, t.thread, t.inst, err)
 	}
 	msg := fmt.Sprintf("moved to %s, same thread; continue", t.acct)
-	if _, err := m.cli(msg, "thread", "send", "--json", t.thread, "-"); err != nil {
-		return "", fmt.Errorf("%s %s: T3 thread %s runs on %s and is filed on %s, but telling it failed: t3 thread send: %v; send it %q",
-			t.project, t.role, t.thread, t.inst, t.dir, err, msg)
+	told := m.now() // before the send: crius-hook may file the turn before the send's proof comes back
+	if err := m.tell(t.thread, msg); err != nil {
+		next := fmt.Sprintf("send it %q", msg)
+		if !errors.Is(err, t3cli.ErrNotSent) {
+			next = fmt.Sprintf("it may have reached the thread: look at `t3 thread show %s` before sending %q again", t.thread, msg)
+		}
+		return "", fmt.Errorf("%s %s: T3 thread %s runs on %s and is filed on %s, but telling it failed: %v; %s",
+			t.project, t.role, t.thread, t.inst, t.dir, err, next)
 	}
-	return fmt.Sprintf("OK %s %s T3 thread %s moved %s -> %s: provider instance %s -> %s, model %s, filed on %s; told it %q",
-		t.project, t.role, t.thread, t.from, t.acct, t.was, t.inst, sh.model, t.dir, msg), nil
+	head := fmt.Sprintf("%s %s: T3 thread %s moved to %s and told", t.project, t.role, t.thread, t.acct)
+	sid, err := m.nextSession(t, told)
+	if err != nil {
+		return "", fmt.Errorf("%s, but %w", head, err)
+	}
+	if sid != t.id {
+		return "", fmt.Errorf("%s, but it runs a new Claude session %s, not %s: T3 started a fresh one on %s, which may hold only a "+
+			"summary of the thread; tell the role what it was doing", head, sid, t.id, t.inst)
+	}
+	return fmt.Sprintf("OK %s %s T3 thread %s moved %s -> %s: provider instance %s -> %s, model %s, filed on %s; told it %q; "+
+		"same Claude session %s", t.project, t.role, t.thread, t.from, t.acct, t.was, t.inst, sh.model, t.dir, msg, sid), nil
+}
+
+// nextSession waits, up to m.settle, for crius-hook to file a turn of the thread at or after told, and gives the Claude
+// session that runs it. None seen is an error: whether the session was kept is then unknown.
+func (m t3Mover) nextSession(t move3, told time.Time) (string, error) {
+	start := m.now()
+	for {
+		ss, err := m.sessions()
+		if err != nil && !errors.Is(err, sessionstate.ErrDamaged) { // one damaged file names no thread; the others still do
+			return "", fmt.Errorf("crius-hook's session records cannot be read (%v): cannot tell whether it kept Claude session %s", err, t.id)
+		}
+		var newest sessionstate.State
+		for _, s := range ss {
+			if s.Thread == t.thread && !s.Time.Before(told) && (newest.SessionID == "" || s.Time.After(newest.Time)) {
+				newest = s
+			}
+		}
+		if newest.SessionID != "" {
+			return newest.SessionID, nil
+		}
+		now := m.now()
+		if !now.Before(start.Add(m.settle)) {
+			return "", fmt.Errorf("no turn of T3 thread %s was filed by crius-hook in %s: cannot tell whether it kept Claude session %s; "+
+				"look at the thread", t.thread, m.settle, t.id)
+		}
+		m.sleep(m.wait)
+	}
 }
 
 // idle waits, up to m.limit, until the thread is idle: threadBusy names nothing and T3 lists no background job (T3
@@ -183,7 +237,7 @@ func (m t3Mover) idle(t move3) error {
 			text := fmt.Sprintf("crius-spawn -move switches this same thread to %s once it is idle: end your turn with nothing "+
 				"running (no background job, no open question). Busy now: %s", t.acct, hold)
 			if err := m.post(t.project, t.role, text); err != nil {
-				fmt.Fprintf(m.log, "crius-spawn: the bus line to %s:%s was not posted (%v); still waiting\n", t.project, t.role, err)
+				fmt.Fprintf(m.log, "crius-spawn: the bus line to %s:%s: %v; still waiting\n", t.project, t.role, err)
 			}
 		}
 		now := m.now()
@@ -211,10 +265,10 @@ func (m t3Mover) show(thread string) (shown, error) {
 
 // instanceIn is the one enabled T3 Claude instance that runs in dir, account acct's folder; none, or more than one, is
 // an error that names them: no guess.
-func instanceIn(all map[string]string, acct, dir string) (string, error) {
+func instanceIn(all map[string]launch.T3Instance, acct, dir string) (string, error) {
 	var ids []string
-	for id, home := range all {
-		if samePath(home) == samePath(dir) {
+	for id, in := range all {
+		if in.Enabled && samePath(in.Home) == samePath(dir) {
 			ids = append(ids, id)
 		}
 	}
@@ -223,7 +277,7 @@ func instanceIn(all map[string]string, acct, dir string) (string, error) {
 	case 1:
 		return ids[0], nil
 	case 0:
-		return "", fmt.Errorf("no enabled T3 Claude provider instance runs in %s (account %s): add one in T3 Code's settings", dir, acct)
+		return "", fmt.Errorf("no enabled T3 Claude provider instance runs in %s (account %s): add or turn one on in T3 Code's settings", dir, acct)
 	}
 	return "", fmt.Errorf("T3 provider instances %s all run in %s (account %s): turn all but one off in T3 Code's settings",
 		strings.Join(ids, ", "), dir, acct)
@@ -242,9 +296,9 @@ var hexWord = regexp.MustCompile(`^[0-9A-Fa-f]{7,40}$`)
 
 // postAsk posts an ASK from crius:lead to project:role on the project's bus log, <home>/bus/<project>.log, with
 // <home>/bin/bus-post, which also hands it to the role's T3 thread as its next turn. The text's hex words (job and thread
-// ids) are marked as no commit. bus-post's exit 5 is posted (no live session named); 8 is posted but not handed to the
-// thread, an error, as the role may never see it.
-func postAsk(home, project, role, text string) error {
+// ids) are marked as no commit. bus-post's exit 5 is posted (no live session named, or its check failed: what it said
+// goes to log); 8 is posted but not handed to the thread, an error, as the role may never see it.
+func postAsk(home, project, role, text string, log io.Writer) error {
 	var notSha []string
 	for _, w := range strings.FieldsFunc(text, func(r rune) bool {
 		return !(r == '_' || r == '-' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z')
@@ -260,7 +314,10 @@ func postAsk(home, project, role, text string) error {
 	said := strings.Join(strings.Fields(string(got)), " ")
 	var ee *exec.ExitError
 	switch {
-	case err == nil, errors.As(err, &ee) && ee.ExitCode() == rcNoSession:
+	case err == nil:
+		return nil
+	case errors.As(err, &ee) && ee.ExitCode() == rcNoSession:
+		fmt.Fprintf(log, "crius-spawn: the bus line to %s:%s was posted; bus-post said: %s\n", project, role, said)
 		return nil
 	case errors.As(err, &ee) && ee.ExitCode() == rcNotDelivered:
 		return fmt.Errorf("posted, but not handed to its T3 thread: %s", said)

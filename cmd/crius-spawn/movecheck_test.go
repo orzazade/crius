@@ -197,3 +197,12 @@ func TestMoveCheckOverrideAllowsOneMoveAndIsConsumed(t *testing.T) {
 		t.Fatalf("a move of ../th-run removed %s: %v", outside, err)
 	}
 }
+
+// A run that failed (12-04: a run that died on the account's usage limit leaves its message with no reply) runs nothing:
+// the message after the last reply waits for no turn, so the thread may move (review of d53f9fa P2-4).
+func TestMoveCheckAllowsAThreadWhoseRunFailed(t *testing.T) {
+	home := checkRig(t)
+	if r := decide(t, home, moveInput("th-failed")); r != "" {
+		t.Fatalf("a thread whose last run failed was denied: %s", r)
+	}
+}

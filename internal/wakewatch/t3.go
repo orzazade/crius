@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -583,13 +584,21 @@ func RemoteRole(home, project, role string) (host, id string, err error) {
 			return r.host, r.id, nil
 		}
 	}
+	// each bad line quotes its text, which opens with its project:role word: ("team:dev legion …")
+	key := strings.ToLower(strconv.Quote(project + ":" + role))
+	key = key[:len(key)-1]
 	for _, b := range bad {
-		if strings.Contains(strings.ToLower(b), strings.ToLower(project+":"+role)) {
+		lb := strings.ToLower(b)
+		if strings.Contains(lb, "("+key+" ") || strings.Contains(lb, "("+key+`\t`) || strings.Contains(lb, "("+key+`")`) {
 			return "", "", fmt.Errorf("%s names %s:%s on a line it cannot use: %s", RemoteThreadsFile(home), project, role, b)
 		}
 	}
 	return "", "", nil
 }
+
+// RunBroke says a thread status is that of a run that did not end well ("failed", "interrupted", "cancelled"): nothing
+// goes on with it, so a message it left with no reply waits for no turn.
+func RunBroke(status string) bool { return brokenRun[status] }
 
 // threadID is a T3 Code thread id that goes into a remote shell line as it is (mcp:0ea2a85e-…).
 var threadID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:._-]*$`)

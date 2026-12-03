@@ -305,7 +305,8 @@ func TestResumeT3SendsTheResumePromptToItsThread(t *testing.T) {
 	}
 }
 
-// T3's provider instances come from its settings.json: only enabled Claude ones, each with the config folder it runs in.
+// T3's provider instances come from its settings.json: only Claude ones, each with the config folder it runs in and
+// whether it is turned on.
 func TestT3InstancesReadsTheClaudeInstances(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	p := filepath.Join(t.TempDir(), "settings.json")
@@ -320,8 +321,18 @@ func TestT3InstancesReadsTheClaudeInstances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got["claudeAgent"] != filepath.Join(home, ".claude") || got["claude-max2"] != "/abs/.claude-max2-personal" {
+	// one turned off still names its folder: the quota logs it wrote before are still placed (review of d53f9fa P2-1)
+	if len(got) != 3 || got["claudeAgent"] != filepath.Join(home, ".claude") || got["claude-max2"] != "/abs/.claude-max2-personal" ||
+		got["claude-off"] != "/abs/.claude-off" {
 		t.Errorf("instances %v", got)
+	}
+	list, err := T3InstanceList(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 3 || list["claude-off"] != (T3Instance{Home: "/abs/.claude-off"}) ||
+		list["claude-max2"] != (T3Instance{Home: "/abs/.claude-max2-personal", Enabled: true}) {
+		t.Errorf("instance list %v", list)
 	}
 	if _, err := T3Instances(filepath.Join(t.TempDir(), "none.json")); err == nil {
 		t.Error("a missing settings.json gave no error")

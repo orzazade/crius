@@ -9,21 +9,28 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orzazade/crius/internal/launch"
 	"github.com/orzazade/crius/internal/sessionstate"
+	"github.com/orzazade/crius/internal/t3cli"
 	"github.com/orzazade/crius/internal/testutil"
 )
 
-// t3MoveRig is role team:dev, running as T3 thread mcp:th-1 on provider instance claude-m3 (account max3, folder m3),
-// with max1 (folder m1, instance claude-m1) picked. A fake t3 answers each `thread show` from busy (one per read, the
-// last repeats) and the thread's current instance; the switch, the bus line and every t3 call are recorded.
+// t3MoveRig is role team:dev, its Claude session sid running as T3 thread mcp:th-1 on provider instance claude-m3
+// (account max3, folder m3), with max1 (folder m1, instance claude-m1) picked. A fake t3 answers each `thread show`
+// from reads (one per read, the last repeats) and the thread's current instance and model; the switch, the bus line,
+// the message that tells the role, and every t3 call are recorded. Once told, the thread's next turn files session
+// after (sid unless a test changes it) for the thread in crius-hook's session records.
 type t3MoveRig struct {
 	home, m1, m3 string
-	inst         string // the thread's provider instance now
-	busy         []bool // one per read of the thread; the last repeats
-	calls        []string
-	sent         []string // stdin of each t3 thread send
+	inst, model  string   // the thread's provider instance and model now
+	reads        []string // the thread's state per read, the last repeats: idle, busy, job, hourglass, failed
+	calls        []string // t3 calls, and "tell" when the role is told
+	sent         []string // what the role was told
+	tellErr      error
 	posts        []string
 	switches     []string // thread instance model of each switch
+	sid, after   string   // the role's session, and the one the thread runs once told ("" files none)
+	toldAt       time.Time
 	clock        time.Time
 	said         strings.Builder
 	mv           mover
@@ -31,7 +38,9 @@ type t3MoveRig struct {
 
 func newT3MoveRig(t *testing.T) *t3MoveRig {
 	t.Helper()
-	x := &t3MoveRig{home: t.TempDir(), inst: "claude-m3", busy: []bool{false}, clock: time.Date(2026, 12, 4, 1, 0, 0, 0, time.UTC)}
+	x := &t3MoveRig{home: t.TempDir(), inst: "claude-m3", model: "claude-opus-5-5", reads: []string{"idle"},
+		sid: "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b", clock: time.Date(2026, 12, 4, 1, 0, 0, 0, time.UTC)}
+	x.after = x.sid
 	d := t.TempDir()
 	x.m1, x.m3 = filepath.Join(d, ".claude-m1"), filepath.Join(d, ".claude-m3")
 	for _, dir := range []string{x.m1, x.m3} {
@@ -41,8 +50,7 @@ func newT3MoveRig(t *testing.T) *t3MoveRig {
 	}
 	testutil.Write(t, filepath.Join(x.home, "accounts.toml"), "[[account]]\nname = \"max1\"\nplan = \"max\"\ndirs = [\""+x.m1+
 		"\"]\n[[account]]\nname = \"max3\"\nplan = \"max\"\ndirs = [\""+x.m3+"\"]\n")
-	s := sessionstate.State{SessionID: "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b", Cwd: "/w/team", Project: "team", Role: "dev",
-		Config: x.m3, Filed: x.m3, Thread: "mcp:th-1"}
+	s := sessionstate.State{SessionID: x.sid, Cwd: "/w/team", Project: "team", Role: "dev", Config: x.m3, Filed: x.m3, Thread: "mcp:th-1"}
 	if err := sessionstate.WriteRole(filepath.Join(x.home, "roles"), s, true); err != nil {
 		t.Fatal(err)
 	}
@@ -53,32 +61,34 @@ func newT3MoveRig(t *testing.T) *t3MoveRig {
 			}
 			return "max1", x.m1, nil
 		},
-		t3: t3Mover{home: x.home, wait: time.Second, limit: 4 * time.Second, log: &x.said,
+		t3: t3Mover{home: x.home, wait: time.Second, limit: 4 * time.Second, settle: 3 * time.Second, log: &x.said,
 			now:   func() time.Time { return x.clock },
 			sleep: func(d time.Duration) { x.clock = x.clock.Add(d) },
-			instances: func() (map[string]string, error) {
-				return map[string]string{"claude-m1": x.m1, "claude-m3": x.m3}, nil
+			instances: func() (map[string]launch.T3Instance, error) {
+				return map[string]launch.T3Instance{"claude-m1": {Home: x.m1, Enabled: true}, "claude-m3": {Home: x.m3, Enabled: true}}, nil
 			},
 			cli: func(stdin string, args ...string) (string, error) {
 				x.calls = append(x.calls, strings.Join(args, " "))
-				switch args[1] {
-				case "send":
-					x.sent = append(x.sent, stdin)
-					return `{"threadId":"mcp:th-1","status":"queued"}`, nil
-				case "show":
-					b := x.busy[0]
-					if len(x.busy) > 1 {
-						x.busy = x.busy[1:]
-					}
-					status, active := "completed", "null"
-					if b {
-						status, active = "running", `"run:7"`
-					}
-					return fmt.Sprintf(`{"thread":{"threadId":"mcp:th-1","status":%q,"activeRunId":%s,"providerInstanceId":%q,`+
-						`"model":"claude-opus-5-5","runCount":7,"pendingRequestCount":0,"pendingBackgroundTasks":[]},`+
-						`"messages":[{"role":"assistant","text":"row done ✅"}]}`, status, active, x.inst), nil
+				if args[1] != "show" {
+					return "", fmt.Errorf("unexpected t3 %q", args)
 				}
-				return "", fmt.Errorf("unexpected t3 %q", args)
+				return x.show(), nil
+			},
+			tell: func(thread, text string) error {
+				x.calls = append(x.calls, "tell")
+				if x.tellErr != nil {
+					return x.tellErr
+				}
+				x.sent = append(x.sent, thread+" "+text)
+				x.toldAt = x.clock
+				return nil
+			},
+			sessions: func() ([]sessionstate.State, error) {
+				ss := []sessionstate.State{{SessionID: x.sid, Thread: "mcp:th-1", Time: x.clock.Add(-time.Hour)}}
+				if !x.toldAt.IsZero() && x.after != "" {
+					ss = append(ss, sessionstate.State{SessionID: x.after, Thread: "mcp:th-1", Time: x.toldAt.Add(time.Second)})
+				}
+				return ss, nil
 			},
 			post: func(project, role, text string) error {
 				x.posts = append(x.posts, project+" "+role+" "+text)
@@ -91,6 +101,28 @@ func newT3MoveRig(t *testing.T) *t3MoveRig {
 			},
 		}}
 	return x
+}
+
+// show is what `t3 thread show --json` prints for the next state in reads.
+func (x *t3MoveRig) show() string {
+	st := x.reads[0]
+	if len(x.reads) > 1 {
+		x.reads = x.reads[1:]
+	}
+	status, active, jobs := "completed", "null", "[]"
+	msgs := `{"role":"user","text":"go"},{"role":"assistant","text":"row done ✅"}`
+	switch st {
+	case "busy":
+		status, active = "running", `"run:7"`
+	case "job":
+		jobs = `[{"taskId":"b7c1e9f","kind":"command","description":"go test ./..."}]`
+	case "hourglass":
+		msgs = `{"role":"user","text":"go"},{"role":"assistant","text":"tests run in the background ⏳"}`
+	case "failed": // the run died on the account's usage limit: no reply after the message
+		status, msgs = "failed", `{"role":"assistant","text":"row done ✅"},{"role":"user","text":"next row"}`
+	}
+	return fmt.Sprintf(`{"thread":{"threadId":"mcp:th-1","status":%q,"activeRunId":%s,"providerInstanceId":%q,"model":%q,`+
+		`"runCount":7,"pendingRequestCount":0,"pendingBackgroundTasks":%s},"messages":[%s]}`, status, active, x.inst, x.model, jobs, msgs)
 }
 
 // filed is the folder the role's file names now.
@@ -120,20 +152,24 @@ func (x *t3MoveRig) neverFresh(t *testing.T) {
 }
 
 // An idle thread is switched at once to the instance of the picked account's folder, with its model kept, read back
-// on that instance, filed on that folder, and told once to continue. No bus line: nothing had to end.
+// on that instance, filed on that folder, told once to continue, and seen running the same Claude session after. No
+// bus line: nothing had to end.
 func TestAnIdleT3ThreadIsSwitchedReadBackAndToldToContinue(t *testing.T) {
 	x := newT3MoveRig(t)
 	out, err := x.mv.move("team", "dev")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "OK team dev T3 thread mcp:th-1 moved max3 -> max1: provider instance claude-m3 -> claude-m1"; !strings.HasPrefix(out, want) {
-		t.Errorf("out %q, want it to open with %q", out, want)
+	for _, want := range []string{"OK team dev T3 thread mcp:th-1 moved max3 -> max1: provider instance claude-m3 -> claude-m1",
+		"same Claude session " + x.sid} {
+		if !strings.Contains(out, want) {
+			t.Errorf("out %q, want %q in it", out, want)
+		}
 	}
 	if len(x.switches) != 1 || x.switches[0] != "mcp:th-1 claude-m1 claude-opus-5-5" {
 		t.Errorf("switches %q", x.switches)
 	}
-	if len(x.sent) != 1 || x.sent[0] != "moved to max1, same thread; continue" {
+	if len(x.sent) != 1 || x.sent[0] != "mcp:th-1 moved to max1, same thread; continue" {
 		t.Errorf("sent %q", x.sent)
 	}
 	if len(x.posts) != 0 {
@@ -142,9 +178,8 @@ func TestAnIdleT3ThreadIsSwitchedReadBackAndToldToContinue(t *testing.T) {
 	if got := x.filed(t); got != x.m1 {
 		t.Errorf("filed on %s, want %s", got, x.m1)
 	}
-	last := x.calls[len(x.calls)-1]
-	if last != "thread send --json mcp:th-1 -" {
-		t.Errorf("last t3 call %q, want the send after the read-back", last)
+	if last := x.calls[len(x.calls)-1]; last != "tell" {
+		t.Errorf("last t3 call %q, want the role told after the read-back", last)
 	}
 	x.neverFresh(t)
 }
@@ -153,7 +188,7 @@ func TestAnIdleT3ThreadIsSwitchedReadBackAndToldToContinue(t *testing.T) {
 // busy, and is switched only once a read finds it idle.
 func TestABusyT3ThreadGetsOneBusLineAndIsSwitchedOnceIdle(t *testing.T) {
 	x := newT3MoveRig(t)
-	x.busy = []bool{true, true, true, false}
+	x.reads = []string{"busy", "busy", "busy", "idle"}
 	if _, err := x.mv.move("team", "dev"); err != nil {
 		t.Fatal(err)
 	}
@@ -178,11 +213,43 @@ func TestABusyT3ThreadGetsOneBusLineAndIsSwitchedOnceIdle(t *testing.T) {
 	x.neverFresh(t)
 }
 
+// What else holds a thread: a background job T3 lists (T3 refuses a switch while one runs; the -move-check hook does not
+// read them, so this wait is the only guard), and a last reply ending on ⏳ (its own job runs). Each gets the bus line and
+// is waited out.
+func TestAT3ThreadWithAJobOrAnHourglassIsWaitedOut(t *testing.T) {
+	for st, want := range map[string]string{"job": "background job(s) b7c1e9f (go test ./...)", "hourglass": "ends on ⏳"} {
+		t.Run(st, func(t *testing.T) {
+			x := newT3MoveRig(t)
+			x.reads = []string{st, st, "idle"}
+			if _, err := x.mv.move("team", "dev"); err != nil {
+				t.Fatal(err)
+			}
+			if len(x.posts) != 1 || !strings.Contains(x.posts[0], want) || len(x.switches) != 1 {
+				t.Errorf("bus lines %q, switches %q, want one line naming %q", x.posts, x.switches, want)
+			}
+		})
+	}
+}
+
+// A run that died (here on the account's usage limit) leaves the message it ran for with no reply, and nothing runs:
+// the thread is idle for a move, at once and with no bus line, which would only start another run on the spent account
+// (review of d53f9fa P2-4).
+func TestAT3ThreadWhoseRunFailedIsMovedAtOnce(t *testing.T) {
+	x := newT3MoveRig(t)
+	x.reads = []string{"failed"}
+	if _, err := x.mv.move("team", "dev"); err != nil {
+		t.Fatal(err)
+	}
+	if len(x.posts) != 0 || len(x.switches) != 1 {
+		t.Errorf("bus lines %q, switches %q", x.posts, x.switches)
+	}
+}
+
 // A thread still busy at the time limit fails loudly: the error names the thread, how long it waited, what held it and
 // that nothing moved. Nothing is switched, filed or sent.
 func TestAT3MoveThatOutwaitsItsLimitFailsLoudlyNamingTheState(t *testing.T) {
 	x := newT3MoveRig(t)
-	x.busy = []bool{true}
+	x.reads = []string{"busy"}
 	_, err := x.mv.move("team", "dev")
 	if err == nil {
 		t.Fatal("no error")
@@ -200,36 +267,46 @@ func TestAT3MoveThatOutwaitsItsLimitFailsLoudlyNamingTheState(t *testing.T) {
 	}
 }
 
-// An account no row names fails before anything is read or switched: no guess.
+// An account no row names fails, with the pick's own words, before anything is switched or posted: no guess. (The
+// thread is read first: its folder says which persona's rows the pick may take.)
 func TestAT3MoveToAnUnknownAccountFailsWithoutAGuess(t *testing.T) {
 	x := newT3MoveRig(t)
 	x.mv.want = "max9"
 	_, err := x.mv.move("team", "dev")
-	if err == nil || !strings.Contains(err.Error(), `no Max row named "max9"`) {
+	if err == nil || !strings.Contains(err.Error(), `no Max row named "max9"`) || !strings.Contains(err.Error(), "nothing moved") {
 		t.Errorf("err %v", err)
 	}
-	if len(x.switches) != 0 || len(x.sent) != 0 || len(x.posts) != 0 {
-		t.Errorf("switches %q, sent %q, bus lines %q", x.switches, x.sent, x.posts)
+	if len(x.switches) != 0 || len(x.sent) != 0 || len(x.posts) != 0 || len(x.calls) != 1 {
+		t.Errorf("switches %q, sent %q, bus lines %q, t3 %q", x.switches, x.sent, x.posts, x.calls)
 	}
 }
 
-// The account's folder must be the home of exactly one enabled T3 Claude instance: none, or two, fails and names them.
-func TestAT3MoveNeedsExactlyOneInstanceInTheAccountsFolder(t *testing.T) {
+// The account's folder must be the home of exactly one enabled T3 Claude instance: none (a turned-off one does not
+// count), or two, fails and names them. A thread on a turned-off instance still moves off it: that is the one to move.
+func TestAT3MoveNeedsExactlyOneEnabledInstanceInTheAccountsFolder(t *testing.T) {
 	for name, tc := range map[string]struct {
-		instances map[string]string
+		instances map[string]launch.T3Instance
 		want      string
 	}{
-		"none": {map[string]string{"claude-m3": "M3"}, "no enabled T3 Claude provider instance runs in M1 (account max1)"},
-		"two":  {map[string]string{"claude-m3": "M3", "claude-a": "M1", "claude-b": "M1"}, "T3 provider instances claude-a, claude-b all run in M1 (account max1)"},
+		"none":     {map[string]launch.T3Instance{"claude-m3": {Home: "M3", Enabled: true}}, "no enabled T3 Claude provider instance runs in M1 (account max1)"},
+		"off":      {map[string]launch.T3Instance{"claude-m3": {Home: "M3", Enabled: true}, "claude-m1": {Home: "M1", Enabled: false}}, "no enabled T3 Claude provider instance runs in M1 (account max1)"},
+		"two":      {map[string]launch.T3Instance{"claude-m3": {Home: "M3", Enabled: true}, "claude-a": {Home: "M1", Enabled: true}, "claude-b": {Home: "M1", Enabled: true}}, "T3 provider instances claude-a, claude-b all run in M1 (account max1)"},
+		"from off": {map[string]launch.T3Instance{"claude-m3": {Home: "M3", Enabled: false}, "claude-m1": {Home: "M1", Enabled: true}}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			x := newT3MoveRig(t)
-			all := map[string]string{}
-			for id, dir := range tc.instances {
-				all[id] = map[string]string{"M1": x.m1, "M3": x.m3}[dir]
+			all := map[string]launch.T3Instance{}
+			for id, in := range tc.instances {
+				all[id] = launch.T3Instance{Home: map[string]string{"M1": x.m1, "M3": x.m3}[in.Home], Enabled: in.Enabled}
 			}
-			x.mv.t3.instances = func() (map[string]string, error) { return all, nil }
+			x.mv.t3.instances = func() (map[string]launch.T3Instance, error) { return all, nil }
 			_, err := x.mv.move("team", "dev")
+			if tc.want == "" {
+				if err != nil || len(x.switches) != 1 {
+					t.Errorf("err %v, switches %q", err, x.switches)
+				}
+				return
+			}
 			want := strings.ReplaceAll(tc.want, "M1", x.m1)
 			if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "nothing moved") {
 				t.Errorf("err %v, want %q", err, want)
@@ -241,12 +318,41 @@ func TestAT3MoveNeedsExactlyOneInstanceInTheAccountsFolder(t *testing.T) {
 	}
 }
 
-// A thread on an instance T3's settings do not list as an enabled Claude instance has no known account to move from.
+// The pick may name a folder by a link to the instance's home (~/.claude-personal is ~/.claude): it is one folder.
+func TestAT3MoveFindsTheInstanceThroughALinkedFolder(t *testing.T) {
+	x := newT3MoveRig(t)
+	link := filepath.Join(t.TempDir(), ".claude-m1-link")
+	if err := os.Symlink(x.m1, link); err != nil {
+		t.Fatal(err)
+	}
+	x.mv.pick = func(project, want, config string) (string, string, error) { return "max1", link, nil }
+	if _, err := x.mv.move("team", "dev"); err != nil {
+		t.Fatal(err)
+	}
+	if len(x.switches) != 1 || x.switches[0] != "mcp:th-1 claude-m1 claude-opus-5-5" {
+		t.Errorf("switches %q", x.switches)
+	}
+}
+
+// A thread on an instance T3's settings do not list as a Claude instance has no known account to move from.
 func TestAT3ThreadOnAnUnknownInstanceIsNotMoved(t *testing.T) {
 	x := newT3MoveRig(t)
 	x.inst = "claude-gone"
 	_, err := x.mv.move("team", "dev")
-	if err == nil || !strings.Contains(err.Error(), `runs on provider instance "claude-gone", which T3's settings list as no enabled Claude instance`) {
+	if err == nil || !strings.Contains(err.Error(), `runs on provider instance "claude-gone", which T3's settings list as no Claude instance`) {
+		t.Errorf("err %v", err)
+	}
+	if len(x.switches) != 0 {
+		t.Errorf("switches %q", x.switches)
+	}
+}
+
+// A thread whose model t3 does not print cannot be switched with its model kept: refused, no guess.
+func TestAT3ThreadWithNoModelIsNotMoved(t *testing.T) {
+	x := newT3MoveRig(t)
+	x.model = ""
+	_, err := x.mv.move("team", "dev")
+	if err == nil || !strings.Contains(err.Error(), "prints no model") || !strings.Contains(err.Error(), "nothing moved") {
 		t.Errorf("err %v", err)
 	}
 	if len(x.switches) != 0 {
@@ -292,16 +398,75 @@ func TestWithoutASwitchTheMoveNamesTheCallAndASecondRunFinishesIt(t *testing.T) 
 	x.neverFresh(t)
 }
 
-// A switch that does not read back on the new instance fails loudly; the role is neither filed there nor told.
+// A switch that does not read back on the new instance, or with another model, fails loudly; the role is neither filed
+// there nor told.
 func TestAT3SwitchThatDoesNotReadBackFailsLoudly(t *testing.T) {
-	x := newT3MoveRig(t)
-	x.mv.t3.switchTo = func(thread, instance, model string) error { x.switches = append(x.switches, thread); return nil }
-	_, err := x.mv.move("team", "dev")
-	if err == nil || !strings.Contains(err.Error(), `T3 thread mcp:th-1 runs on provider instance "claude-m3" after the switch, not "claude-m1"`) {
-		t.Errorf("err %v", err)
+	for name, tc := range map[string]struct {
+		model, want string
+	}{
+		"instance": {"", `T3 thread mcp:th-1 runs on provider instance "claude-m3" after the switch, not "claude-m1"`},
+		"model":    {"claude-haiku-5-5", `runs model "claude-haiku-5-5", not "claude-opus-5-5"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newT3MoveRig(t)
+			x.mv.t3.switchTo = func(thread, instance, model string) error {
+				x.switches = append(x.switches, thread)
+				if tc.model != "" {
+					x.inst, x.model = instance, tc.model
+				}
+				return nil
+			}
+			_, err := x.mv.move("team", "dev")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err %v, want %q", err, tc.want)
+			}
+			if len(x.sent) != 0 || x.filed(t) != x.m3 {
+				t.Errorf("sent %q, filed %s", x.sent, x.filed(t))
+			}
+		})
 	}
-	if len(x.sent) != 0 || x.filed(t) != x.m3 {
-		t.Errorf("sent %q, filed %s", x.sent, x.filed(t))
+}
+
+// After the switch the thread's next turn must run the same Claude session. One crius-hook files under another id is a
+// fresh session T3 started (11-18: it gets only a summary of the thread): loud, naming both. None seen in the limit is
+// "cannot tell", not success. Either way the thread did move and was told: the error says so.
+func TestAfterTheSwitchTheSameClaudeSessionMustRunTheThread(t *testing.T) {
+	for name, tc := range map[string]struct{ after, want string }{
+		"new":  {"9a8b7c6d-0000-4000-8000-000000000009", "runs a new Claude session 9a8b7c6d-0000-4000-8000-000000000009, not 6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"},
+		"none": {"", "no turn of T3 thread mcp:th-1 was filed by crius-hook in 3s: cannot tell whether it kept Claude session 6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newT3MoveRig(t)
+			x.after = tc.after
+			_, err := x.mv.move("team", "dev")
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "moved to max1 and told") {
+				t.Errorf("err %v, want %q", err, tc.want)
+			}
+			if len(x.sent) != 1 || x.filed(t) != x.m1 {
+				t.Errorf("sent %q, filed %s", x.sent, x.filed(t))
+			}
+		})
+	}
+}
+
+// Telling the role is proved (t3cli.Deliver). A send t3 refused says to send it; one that may have gone says to look at
+// the thread first, never to send again blind.
+func TestTellingTheRoleSaysWhetherToSendAgain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err        error
+		want, nope string
+	}{
+		"not sent": {fmt.Errorf("t3 thread send mcp:th-1: %w: exit 1", t3cli.ErrNotSent), `send it "moved to max1, same thread; continue"`, "look at"},
+		"unproved": {fmt.Errorf("t3 thread send mcp:th-1: %w", t3cli.ErrUnproved), "it may have reached the thread: look at `t3 thread show mcp:th-1`", "send it"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newT3MoveRig(t)
+			x.tellErr = tc.err
+			_, err := x.mv.move("team", "dev")
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), tc.nope) {
+				t.Errorf("err %v, want %q and not %q", err, tc.want, tc.nope)
+			}
+		})
 	}
 }
 
@@ -323,6 +488,11 @@ func TestAT3RoleOnAnotherMachineIsRefusedByName(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "names team:dev on a line it cannot use") || len(x.calls) != 0 {
 		t.Errorf("bad line: err %v, t3 %q", err, x.calls)
 	}
+	// a bad line of another role whose name starts the same (team:dev2) is not this role's
+	testutil.Write(t, filepath.Join(x.home, "state", "t3-remote-threads"), "team:dev2 mars mcp:th-9\n")
+	if _, err = x.mv.move("team", "dev"); err != nil {
+		t.Errorf("team:dev2's bad line: err %v", err)
+	}
 }
 
 // postAsk runs <home>/bin/bus-post on the project's bus log, <home>/bus/<project>.log, as crius:lead to project:role,
@@ -338,9 +508,13 @@ func TestPostAskRunsBusPostOnTheProjectsLog(t *testing.T) {
 	}
 	for _, tc := range []struct{ rc, want string }{{"0", ""}, {"5", ""}, {"8", "posted, but not handed to its T3 thread"}, {"2", "bus-post: said this"}} {
 		testutil.Write(t, filepath.Join(home, "rc"), tc.rc)
-		err := postAsk(home, "team", "dev", "busy: job 5f3a9c1e runs")
+		var log strings.Builder
+		err := postAsk(home, "team", "dev", "busy: job 5f3a9c1e runs", &log)
 		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
 			t.Errorf("exit %s: err %v, want %q", tc.rc, err, tc.want)
+		}
+		if tc.rc == "5" && !strings.Contains(log.String(), "bus-post: said this") {
+			t.Errorf("exit 5 said %q, want bus-post's words", log.String())
 		}
 	}
 	b, err := os.ReadFile(args)

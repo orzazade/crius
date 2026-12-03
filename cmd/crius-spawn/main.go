@@ -64,6 +64,7 @@ import (
 	"github.com/orzazade/crius/internal/quota"
 	"github.com/orzazade/crius/internal/sessionstate"
 	"github.com/orzazade/crius/internal/store"
+	"github.com/orzazade/crius/internal/t3cli"
 )
 
 func main() {
@@ -145,9 +146,14 @@ func main() {
 			os.Exit(2)
 		}
 		m := mover{home: store.Home(), want: *account, tries: 60, wait: time.Second, procs: psProcs, cmux: runCmux,
-			t3: t3Mover{home: store.Home(), cli: runT3, instances: t3Instances, switchTo: noSwitch, log: os.Stderr,
-				now: time.Now, sleep: time.Sleep, wait: 5 * time.Second, limit: t3MoveLimit,
-				post: func(project, role, text string) error { return postAsk(store.Home(), project, role, text) }},
+			t3: t3Mover{home: store.Home(), cli: runT3, instances: t3InstanceList, switchTo: noSwitch, log: os.Stderr,
+				now: time.Now, sleep: time.Sleep, wait: 5 * time.Second, limit: t3MoveLimit, settle: launch.StartLimit,
+				sessions: t3.Sessions,
+				post:     func(project, role, text string) error { return postAsk(store.Home(), project, role, text, os.Stderr) },
+				tell: func(thread, text string) error {
+					_, err := t3cli.Deliver(t3cli.Bin(store.Home(), "t3"), thread, text, t3Timeout)
+					return err
+				}},
 			pick: func(project, want, config string) (string, string, error) {
 				name, dir, why, err := ingest.PickMove(store.Home(), project, want, config)
 				if why != "" {
@@ -384,7 +390,15 @@ func runT3(stdin string, args ...string) (string, error) {
 }
 
 // t3Instances reads T3 Code's provider instances from its settings.json, in $T3CODE_HOME (default ~/.t3).
-func t3Instances() (map[string]string, error) {
+func t3Instances() (map[string]string, error) { return launch.T3Instances(t3Settings()) }
+
+// t3InstanceList is t3Instances with whether each is turned on.
+func t3InstanceList() (map[string]launch.T3Instance, error) {
+	return launch.T3InstanceList(t3Settings())
+}
+
+// t3Settings is T3 Code's settings.json, in $T3CODE_HOME (default ~/.t3).
+func t3Settings() string {
 	home := os.Getenv("T3CODE_HOME")
 	if h, err := os.UserHomeDir(); err == nil {
 		switch {
@@ -394,7 +408,7 @@ func t3Instances() (map[string]string, error) {
 			home = filepath.Join(h, home[1:])
 		}
 	}
-	return launch.T3Instances(filepath.Join(home, "userdata", "settings.json"))
+	return filepath.Join(home, "userdata", "settings.json")
 }
 
 // fileThere says p is there, a link that points nowhere too: running it then fails under its own name.

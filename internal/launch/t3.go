@@ -184,9 +184,30 @@ func ResumeT3(thread string, t T3) error {
 	return err
 }
 
-// T3Instances reads T3 Code's settings.json (path) and gives its enabled Claude provider instances: id -> the config
-// folder each runs in, ~ expanded. One turned off ("enabled": false; T3 keeps max2's) runs no thread.
+// T3Instances reads T3 Code's settings.json (path) and gives its Claude provider instances: id -> the config folder
+// each runs in, ~ expanded.
 func T3Instances(path string) (map[string]string, error) {
+	list, err := T3InstanceList(path)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for id, in := range list {
+		out[id] = in.Home
+	}
+	return out, nil
+}
+
+// T3Instance is one of T3 Code's Claude provider instances: the config folder it runs in, and whether it is turned on
+// (T3 keeps one turned off, "enabled": false, in its settings; it runs no thread).
+type T3Instance struct {
+	Home    string
+	Enabled bool
+}
+
+// T3InstanceList reads T3 Code's settings.json (path) and gives its Claude provider instances by id, ~ expanded in
+// their folders, turned off ones too: a thread may still be on one, and the quota logs it wrote are still placed.
+func T3InstanceList(path string) (map[string]T3Instance, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -203,16 +224,16 @@ func T3Instances(path string) (map[string]string, error) {
 	if err := json.Unmarshal(b, &v); err != nil {
 		return nil, fmt.Errorf("%s: %v", path, err)
 	}
-	out := map[string]string{}
+	out := map[string]T3Instance{}
 	for id, in := range v.Instances {
-		if in.Driver != "claudeAgent" || in.Config.Home == "" || in.Enabled != nil && !*in.Enabled {
+		if in.Driver != "claudeAgent" || in.Config.Home == "" {
 			continue
 		}
 		home := in.Config.Home
 		if h, err := os.UserHomeDir(); err == nil && (home == "~" || strings.HasPrefix(home, "~/")) {
 			home = filepath.Join(h, home[1:])
 		}
-		out[id] = home
+		out[id] = T3Instance{Home: home, Enabled: in.Enabled == nil || *in.Enabled}
 	}
 	return out, nil
 }
