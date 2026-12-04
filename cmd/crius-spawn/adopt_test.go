@@ -33,6 +33,10 @@ func twelveFour(t *testing.T) (home, user string) {
 		testutil.Write(t, filepath.Join(home, "bus", s.log), "2026-12-04T18:09 NEED "+s.sender+" -> crius:lead — please\n"+
 			"2026-12-04T18:10 DECISION crius:lead -> "+s.sender+" — done\n")
 	}
+	// review P2-5: a thread whose brief only quotes a bus-post as sku-96965:lead did not post as it
+	testutil.Write(t, filepath.Join(home, "sessions", "brief.json"), `{"session_id":"brief","time":"2026-12-04T19:00:00+04:00","role":"unknown","t3_thread":"th-brief"}`)
+	testutil.Write(t, filepath.Join(user, ".claude", "projects", "-y", "brief.jsonl"),
+		`{"type":"user","message":{"content":"post with: bus-post ~/.crius/bus/sku-96965.log NEED sku-96965:lead crius:lead \\"x\\" (tool_use)"}}`+"\n")
 	testutil.Write(t, filepath.Join(home, "roles", "crius.lead.json"), `{"session_id":"c","project":"crius","role":"lead","t3_thread":"th-crius"}`)
 	// an old sender, out of the window; one from a tab (no thread posted as it) that asks; a watcher that asks nothing
 	testutil.Write(t, filepath.Join(home, "bus", "old.log"), "2026-11-01T10:00 NEED old:lead -> crius:lead — x\n"+
@@ -104,5 +108,32 @@ func TestAdoptFilesARunningThreadAfterReadingItBack(t *testing.T) {
 	if err := adopt(home, "sku-96965", "lead", synThread, show, now, &out); err == nil ||
 		!strings.Contains(err.Error(), "already filed as synapse:lead") {
 		t.Errorf("err %v", err)
+	}
+}
+
+// Review P1/P2-6: -adopt names the file that holds a thread filed as another role, and leaves a role filed to a live
+// cmux tab alone until that role is closed.
+func TestAdoptRefusesAThreadFiledElsewhereAndALiveTabRole(t *testing.T) {
+	home, _ := twelveFour(t)
+	now := time.Date(2026, 12, 4, 23, 55, 0, 0, time.Local)
+	ok := func(string) error { return nil }
+	var out strings.Builder
+	testutil.Write(t, filepath.Join(home, "roles", "synapse.qa.json"), `{"session_id":"e583f0c0","project":"synapse","role":"qa","t3_thread":"`+synThread+`"}`)
+	err := adopt(home, "synapse", "lead", synThread, ok, now, &out)
+	if err == nil || !strings.Contains(err.Error(), "already filed as synapse:qa ("+filepath.Join(home, "roles", "synapse.qa.json")+")") {
+		t.Errorf("err %v", err)
+	}
+	testutil.Write(t, filepath.Join(home, "roles", "sku-96965.lead.json"), `{"session_id":"tab1","project":"sku-96965","role":"lead","workspace":"ws","surface":"sf"}`)
+	if err := adopt(home, "sku-96965", "lead", skuThread, ok, now, &out); err == nil || !strings.Contains(err.Error(), "crius-spawn -close sku-96965 lead") {
+		t.Fatalf("err %v", err)
+	}
+	if err := sessionstate.CloseRole(filepath.Join(home, "roles"), "sku-96965", "lead", "tab1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := adopt(home, "sku-96965", "lead", skuThread, ok, now, &out); err != nil {
+		t.Fatalf("after close: %v", err)
+	}
+	if s, err := sessionstate.ReadRole(filepath.Join(home, "roles"), "sku-96965", "lead"); err != nil || s.Thread != skuThread || s.Surface != "" {
+		t.Errorf("role %+v %v", s, err)
 	}
 }

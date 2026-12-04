@@ -24,6 +24,7 @@ func handLaunched(t *testing.T, home, sid, thread, name string) {
 // T3 thread as project:role whose role has no file now files the role to that thread, so the answer reaches it.
 func TestAPostFromAnUnfiledThreadFilesItsRoleSoTheAnswerIsDelivered(t *testing.T) {
 	home, log := setup(t)
+	log = ownBus(t, home, "sku-96965")
 	roles(t, home)
 	thread := "mcp:launch:dfabea955b9f1df7625bdbd8595ce9a52c584f4634fbbddb3794cc2274cc0be8"
 	handLaunched(t, home, "3eb8e636", thread, "96965 SKU Builder: modern, faster Angular 22")
@@ -61,6 +62,7 @@ func TestAPostFromAnUnfiledThreadFilesItsRoleSoTheAnswerIsDelivered(t *testing.T
 // ran. Once the thread has posted as synapse:lead, an ASK to it goes to the thread, not "no live session".
 func TestAnAskToAThreadThatPostedAsTheRoleIsNotNoLiveSession(t *testing.T) {
 	home, log := setup(t)
+	log = ownBus(t, home, "synapse")
 	roles(t, home)
 	thread := "mcp:launch:f7968d0b298ad2b1d6fdd670985dbbbfcaafcf83bfd253b0065e87dc76cacf01"
 	handLaunched(t, home, "e583f0c0", thread, "Synapse: port to Rust, end to end (full send)")
@@ -85,6 +87,7 @@ func TestAnAskToAThreadThatPostedAsTheRoleIsNotNoLiveSession(t *testing.T) {
 // the role's answers would land in Crius's thread.
 func TestAThreadFiledAsOneRoleIsNotFiledAsAnother(t *testing.T) {
 	home, log := setup(t)
+	log = ownBus(t, home, "axon")
 	roles(t, home)
 	t.Setenv("T3CODE_THREAD_ID", "th-crius")
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "c")
@@ -113,5 +116,44 @@ func TestANeedFromASenderNobodyCanAnswerSaysSo(t *testing.T) {
 	if !strings.Contains(errs, "answers to sku-96965:lead will not reach it") ||
 		!strings.Contains(errs, "crius-spawn -adopt sku-96965 lead <thread id>") {
 		t.Errorf("stderr %q", errs)
+	}
+}
+
+// ownBus is the project's own bus log in home.
+func ownBus(t *testing.T, home, project string) string {
+	t.Helper()
+	log := filepath.Join(home, "bus", project+".log")
+	testutil.Write(t, log, "")
+	return log
+}
+
+// Review P1: any process in a thread's env posts with its thread id — a subagent as synapse:qa, a tool as
+// playbook:watch, a lead on another project's bus. None of them is filed to the thread (the thread would be taken from
+// its lead); an ask from one says how to file it.
+func TestOnlyALeadOnItsOwnBusIsFiledByItsPost(t *testing.T) {
+	home, _ := setup(t)
+	roles(t, home)
+	thread := "mcp:launch:f7968d0b"
+	handLaunched(t, home, "e583f0c0", thread, "Synapse: port to Rust, end to end (full send)")
+	t.Setenv("T3CODE_THREAD_ID", thread)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "e583f0c0")
+	syn, axon := ownBus(t, home, "synapse"), ownBus(t, home, "axon")
+	for _, c := range []struct{ log, from string }{{syn, "synapse:qa"}, {syn, "playbook:watch"}, {axon, "synapse:lead"}} {
+		rc, errs := post(t, at("2026-12-04T20:00"), c.log, "NEED", c.from, "crius:lead", "x")
+		if rc != 0 {
+			t.Fatalf("%s rc %d: %s", c.from, rc, errs)
+		}
+		p, r, _ := strings.Cut(c.from, ":")
+		if _, err := os.Stat(filepath.Join(home, "roles", p+"."+r+".json")); err == nil {
+			t.Errorf("%s on %s was filed to the thread", c.from, filepath.Base(c.log))
+		}
+		if !strings.Contains(errs, "only a lead posting on its own bus") || !strings.Contains(errs, "crius-spawn -adopt "+p+" "+r) {
+			t.Errorf("%s: stderr %q", c.from, errs)
+		}
+	}
+	// then the lead on its own bus is filed
+	if rc, errs := post(t, at("2026-12-04T20:01"), syn, "INFO", "synapse:lead", "crius:lead", "x"); rc != 0 ||
+		!strings.Contains(errs, "filed synapse:lead as T3 thread "+thread) {
+		t.Fatalf("rc %d: %s", rc, errs)
 	}
 }

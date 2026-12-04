@@ -8,6 +8,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -41,12 +43,14 @@ func adopt(home, project, role, thread string, show func(id string) error, now t
 	return nil
 }
 
-var busSender = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})Z? ([A-Z][A-Z-]*) ([a-z0-9][a-z0-9-]*:[a-z0-9][a-z0-9-]*) ->`)
+var busSender = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z?) ([A-Z][A-Z-]*) ([a-z0-9][a-z0-9-]*:[a-z0-9][a-z0-9-]*) ->`)
 
 // sent is a sender's latest line in the window, and whether one of its lines asked for an answer (NEED, NEED-OWNER, ASK).
 type sent struct {
-	at, log string
-	asked   bool
+	at    time.Time
+	stamp string
+	log   string
+	asked bool
 }
 
 // listUnfiled prints one line per role that posted on a bus in home/bus in the last window with no role file: the one T3
@@ -66,13 +70,17 @@ func listUnfiled(home, user string, now time.Time, window time.Duration, out io.
 			if m == nil {
 				return
 			}
-			at, err := time.ParseInLocation("2006-01-02T15:04", m[1], now.Location())
+			loc := now.Location()
+			if strings.HasSuffix(m[1], "Z") {
+				loc = time.UTC
+			}
+			at, err := time.ParseInLocation("2006-01-02T15:04", strings.TrimSuffix(m[1], "Z"), loc)
 			if err != nil || at.Before(since) {
 				return
 			}
 			s, asked := senders[m[3]], m[2] == "NEED" || m[2] == "NEED-OWNER" || m[2] == "ASK"
-			if m[1] > s.at {
-				s.at, s.log = m[1], filepath.Base(l)
+			if at.After(s.at) {
+				s.at, s.stamp, s.log = at, m[1], filepath.Base(l)
 			}
 			s.asked = s.asked || asked
 			senders[m[3]] = s
@@ -99,7 +107,8 @@ func listUnfiled(home, user string, now time.Time, window time.Duration, out io.
 	}
 	type cand struct {
 		s    sessionstate.State
-		text string
+		cmds string // the Bash commands the session ran, one per line: a brief or a delivered line that quotes a
+		// bus-post command is no post (review P2-5)
 	}
 	var cands []cand
 	for _, s := range ss {
@@ -122,16 +131,16 @@ func listUnfiled(home, user string, now time.Time, window time.Duration, out io.
 				fmt.Fprintf(out, "NOT READ: %s: %v\n", p, err)
 				continue
 			}
-			cands = append(cands, cand{s, string(b)})
+			cands = append(cands, cand{s, bashCommands(b)})
 		}
 	}
 	printed := 0
 	for _, n := range names {
-		post := regexp.MustCompile(`bus-post\s+\S+\.log\s+[A-Z][A-Z-]*\s+['"\\]*` + regexp.QuoteMeta(n) + `['"\\]*\s`)
+		post := regexp.MustCompile(`(?m)\bbus-post\s+(?:--at\s+\S+\s+)?\S+\s+[A-Z][A-Z-]*\s+['"]?` + regexp.QuoteMeta(n) + `['"]?\s`)
 		var threads []string
 		var by sessionstate.State
 		for _, c := range cands {
-			if post.MatchString(c.text) && !slices.Contains(threads, c.s.Thread) {
+			if post.MatchString(c.cmds) && !slices.Contains(threads, c.s.Thread) {
 				threads, by = append(threads, c.s.Thread), c.s
 			}
 		}
@@ -143,7 +152,7 @@ func listUnfiled(home, user string, now time.Time, window time.Duration, out io.
 		switch len(threads) {
 		case 0:
 			fmt.Fprintf(out, "UNFILED %s: posted at %s on %s, but no T3 thread on this Mac posted as it (a tab named "+
-				"otherwise, another machine, or its session file is gone): answers to it reach nobody\n", n, senders[n].at, senders[n].log)
+				"otherwise, another machine, or its session file is gone): answers to it reach nobody\n", n, senders[n].stamp, senders[n].log)
 		case 1:
 			fmt.Fprintf(out, "UNFILED %s: T3 thread %s (session %s) posted as it. File it: crius-spawn -adopt %s %s %s\n",
 				n, by.Thread, by.SessionID, p, r, by.Thread)
@@ -167,4 +176,34 @@ func eachLine(path string, f func(string)) error {
 		f(sc.Text())
 	}
 	return sc.Err()
+}
+
+// bashCommands gives the commands of the Bash tool calls in a Claude Code transcript (JSON lines), one per line.
+func bashCommands(transcript []byte) string {
+	var out strings.Builder
+	for _, line := range bytes.Split(transcript, []byte("\n")) {
+		if !bytes.Contains(line, []byte(`"tool_use"`)) {
+			continue
+		}
+		var rec struct {
+			Message struct {
+				Content []struct {
+					Type  string `json:"type"`
+					Name  string `json:"name"`
+					Input struct {
+						Command string `json:"command"`
+					} `json:"input"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &rec) != nil {
+			continue
+		}
+		for _, c := range rec.Message.Content {
+			if c.Type == "tool_use" && c.Name == "Bash" {
+				out.WriteString(c.Input.Command + "\n")
+			}
+		}
+	}
+	return out.String()
 }

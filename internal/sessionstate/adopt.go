@@ -80,20 +80,36 @@ func ThreadSession(home, thread, sessionID string) (State, error) {
 	return best, nil
 }
 
-// FileThread makes the session that runs in thread (see ThreadSession) the current session of project:role. A thread is
-// one role: one already filed as another role is refused. With replace false it writes only when the role has no file.
-// It gives the state written.
+// FileThread makes the session that runs in thread (see ThreadSession) the current session of project:role, holding the
+// role's lock. A thread is one role: one already filed as another role is refused, naming that role's file. With replace
+// false it writes only when the role has no file; with replace true it still refuses a role filed to a cmux tab whose
+// session is not closed (crius-hook keeps the role for that tab), and takes the session out of the role's closed mark. The file is read back: a role another session took first is an error. It
+// gives the state written.
 func FileThread(home, project, role, thread, sessionID string, now time.Time, replace bool) (State, error) {
 	if thread == "" {
 		return State{}, errors.New("no thread id")
 	}
-	if _, err := RolePath(filepath.Join(home, "roles"), project, role); err != nil {
+	roles := filepath.Join(home, "roles")
+	unlock, err := LockRole(roles, project, role)
+	if err != nil {
 		return State{}, err
 	}
+	defer unlock()
 	if other, err := ThreadRole(home, thread); err != nil {
 		return State{}, err
-	} else if other != "" && other != project+":"+role {
-		return State{}, fmt.Errorf("thread %s is already filed as %s", thread, other)
+	} else if op, or, _ := strings.Cut(other, ":"); other != "" && other != project+":"+role {
+		p, _ := RolePath(roles, op, or)
+		return State{}, fmt.Errorf("thread %s is already filed as %s (%s): close that role or remove its file first",
+			thread, other, p)
+	}
+	if cur, err := ReadRole(roles, project, role); err == nil && (cur.Workspace != "" || cur.Surface != "") {
+		if closed, cerr := IsClosed(roles, project, role, cur.SessionID); cerr != nil {
+			return State{}, cerr
+		} else if !closed {
+			return State{}, fmt.Errorf("%s:%s is filed to cmux tab %s %s (session %s), which crius-hook keeps for it: "+
+				"close the role first (crius-spawn -close %s %s)", project, role, cur.Workspace, cur.Surface, cur.SessionID,
+				project, role)
+		}
 	}
 	s, err := ThreadSession(home, thread, sessionID)
 	if err != nil {
@@ -102,5 +118,20 @@ func FileThread(home, project, role, thread, sessionID string, now time.Time, re
 	s.Project, s.Role, s.Thread = project, role, thread
 	s.Filed, s.Started, s.StartedBound = s.Config, now, false
 	s.Waits, s.Opened = nil, nil
-	return s, WriteRole(filepath.Join(home, "roles"), s, replace)
+	if err := WriteRole(roles, s, replace); err != nil {
+		return State{}, err
+	}
+	if replace {
+		if err := OpenRole(roles, project, role, s.SessionID); err != nil {
+			return State{}, err
+		}
+	}
+	got, err := ReadRole(roles, project, role)
+	if err != nil {
+		return State{}, err
+	}
+	if got.SessionID != s.SessionID || got.Thread != thread {
+		return State{}, fmt.Errorf("%s:%s was filed by session %s (thread %q) first", project, role, got.SessionID, got.Thread)
+	}
+	return got, nil
 }

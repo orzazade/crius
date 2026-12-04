@@ -313,7 +313,7 @@ func postLine(args []string, now time.Time, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "bus-post: write failed:", err)
 		return 1
 	}
-	fileSender(filepath.Dir(filepath.Dir(log)), typ, from, now, stderr)
+	fileSender(filepath.Dir(filepath.Dir(log)), log, typ, from, now, stderr)
 	if typ == "CORRECTED" {
 		sayRepeat(filepath.Dir(filepath.Dir(log)), log, line, causeOf(posted), from, stamp, stderr)
 	}
