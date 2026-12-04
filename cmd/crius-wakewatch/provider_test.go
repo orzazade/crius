@@ -44,7 +44,7 @@ func TestProviderCmdFixtureRun(t *testing.T) {
 	var out strings.Builder
 	code := providerCmd([]string{"-fixtures", filepath.Join("testdata", "provider-demo")}, &out)
 	s := out.String()
-	if code != 0 || !strings.Contains(s, "4 failed or interrupted T3 thread(s) read, 2 remote tab(s) read, 2 stopped by a provider error") ||
+	if code != 0 || !strings.Contains(s, "4 failed or interrupted T3 thread(s) read, 2 remote tab(s) read, 2 stopped or died") || strings.Contains(s, "ALERT") || // a sign-in and a usage-limit failure: the account checks say those
 		!strings.Contains(s, `would restart T3 thread "AXI · ms-flow" (AXI, mcp:launch:5a5f14c172d168c6f392c40cd7b2b5f3a67407a80288f350f5efdc62ff3899d7) after a provider error (Failed to authenticate. API Error: 403 Attention Required! | Cloudflare)`) ||
 		!strings.Contains(s, "would restart tab legion quotes:dev after a provider error (Please run /login · API Error: 403 Attention Required! | Cloudflare)") ||
 		strings.Count(s, "would restart") != 2 {
@@ -59,7 +59,7 @@ func TestProviderCmdAskDemo(t *testing.T) {
 	var out strings.Builder
 	code := providerCmd([]string{"-fixtures", filepath.Join("testdata", "ask-demo")}, &out)
 	s := out.String()
-	if code != 1 || !strings.Contains(s, "2 remote tab(s) read, 0 stopped by a provider error, 0 on a prompt, 1 asking") ||
+	if code != 1 || !strings.Contains(s, "2 remote tab(s) read, 0 stopped or died, 0 on a prompt, 1 asking") ||
 		!strings.Contains(s, `ALERT: question unanswered for 10 min in tab thinkpad staffy:builder: first seen at `) ||
 		!strings.Contains(s, `its last reply ends "❓ Need: where the test database copy is, or a go to make one."; no NEED, NEED-OWNER or ASK line from staffy:builder on the bus since `) ||
 		!strings.Contains(s, "tab thinkpad staffy:qa: no prompt, no provider stop, no open ask") ||
@@ -104,7 +104,7 @@ func TestProviderCmdFrozenDemo(t *testing.T) {
 		}
 	}
 	// the ask check (remote-tab-asks) lists each tab it read in a dry run; only the alert must leave builder-2 and qa out
-	if code != 0 || !strings.Contains(s, "3 remote tab(s) read, 0 stopped by a provider error, 0 on a prompt, 0 asking, 1 with unsent text") ||
+	if code != 0 || !strings.Contains(s, "3 remote tab(s) read, 0 stopped or died, 0 on a prompt, 0 asking, 1 with unsent text") ||
 		!strings.Contains(s, "ALERT: tab legion quotes:dev stopped taking input") ||
 		!strings.Contains(s, "for 5 min (first seen 16:53)") ||
 		!strings.Contains(s, "ssh legion 'kill -TERM 200 && ") ||

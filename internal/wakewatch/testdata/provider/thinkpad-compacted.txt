@@ -1,0 +1,20 @@
+⏺ The build is green, the PR is open with auto-complete off. Now I post READY, update the board, and start QA.
+
+⏺ Bash(cd ~/work/build && ./board-set ECHO -- state=qa)
+  ⎿  board rc=0
+     post rc=0
+
+⏺ API Error: Connection lost mid-response. The response above may be incomplete.
+
+✻ Worked for 14m 12s · done 5:51 PM
+  ⎿  Read tests/Echo.Tests/EchoTests.cs (113 lines)
+  ⎿  Read docs/criteria-echo.md (52 lines)
+  ⎿  Skills restored (humanizer)
+
+● Compacted while idle, before the prompt cache expired · turn off with "idleCompaction": false in settings.json
+                                                                                                    ✔ Update installed · restart to apply
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── axi ─
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  quota login 000000000000: 7d 30% (resets Thu 02:00)
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

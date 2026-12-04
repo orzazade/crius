@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,8 +47,34 @@ LEFT JOIN projection_projects p ON p.project_id = t.project_id
 WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND p.archived_at IS NULL
  AND r.status IN ('failed', 'interrupted')`
 
-// failedThreads reads T3 Code's store with sqlite3 (mode=ro: the T3 server keeps it open in WAL mode).
+// failedThreads reads the failed and interrupted threads of every T3 Code store: the Mac's, then each box of
+// wakewatch.Remotes that keeps one (12-04: Quotes · item 7 died on the Legion and only the Mac's store was read). A box it
+// cannot read is named in the error; the others are still given.
 func failedThreads() ([]wakewatch.FailedThread, error) {
+	out, err := macFailedThreads()
+	var errs []error
+	if err != nil {
+		errs = append(errs, wakewatch.EnvError{Err: err})
+	}
+	for _, host := range slices.Sorted(maps.Keys(wakewatch.Remotes)) {
+		b, err := onHostIn(host, strings.NewReader(failedQuery), remoteFailed)
+		var ths []wakewatch.FailedThread
+		if err == nil {
+			ths, err = parseFailedThreads(b)
+		}
+		if err != nil {
+			errs = append(errs, wakewatch.EnvError{Env: host, Err: err})
+		}
+		for _, th := range ths {
+			th.Env = host
+			out = append(out, th)
+		}
+	}
+	return out, errors.Join(errs...)
+}
+
+// macFailedThreads reads the Mac's T3 store with sqlite3 (mode=ro: the T3 server keeps it open in WAL mode).
+func macFailedThreads() ([]wakewatch.FailedThread, error) {
 	db := t3State()
 	if _, err := os.Stat(db); err != nil {
 		return nil, err
@@ -56,6 +84,40 @@ func failedThreads() ([]wakewatch.FailedThread, error) {
 		return nil, fmt.Errorf("sqlite3 %s: %v", db, err)
 	}
 	return parseFailedThreads(out)
+}
+
+// remoteFailed runs failedQuery (on stdin) read-only against a box's T3 store and prints its rows as `sqlite3 -json`
+// does. The store is that of the box's one running `t3 serve` (its --base-dir; the Legion's is not ~/.t3), else ~/.t3's.
+// A box with no server and no T3 store within 4 folders of its home prints [] (no T3 there). Two servers, a server whose
+// store is missing, or a store with no server (T3 there is down, so its threads cannot be read live) exit 69. The boxes
+// have no sqlite3 binary, so python3's sqlite3 module reads it, as LoginRemote reads a config already.
+const remoteFailed = `l=$(ps -o args= -u "$(id -u)" | awk '$2=="serve" && $1 ~ /(^|\/)t3$/'); n=$(printf '%s\n' "$l" | grep -c .); ` +
+	`[ "$n" -le 1 ] || { echo "want at most one running t3 serve here, found $n" >&2; exit 69; }; ` +
+	`if [ "$n" = 0 ]; then s=$(find "$HOME" -maxdepth 4 -path '*/userdata/statev2.sqlite' 2>/dev/null | head -n 3 | tr '\n' ' '); ` +
+	`[ -z "$s" ] && { echo '[]'; exit 0; }; echo "no t3 serve runs here, but a T3 store does: $s" >&2; exit 69; fi; ` +
+	`d=; set -- $l; while [ $# -gt 0 ]; do case $1 in --base-dir) d=$2;; --base-dir=*) d=${1#*=};; esac; shift; done; ` +
+	`db=${d:-$HOME/.t3}/userdata/statev2.sqlite; ` +
+	`[ -f "$db" ] || { echo "t3 serve runs, but $db is missing" >&2; exit 69; }; ` +
+	`python3 -I -c 'import json,sqlite3,sys
+c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True,timeout=5)
+c.row_factory=sqlite3.Row
+print(json.dumps([dict(r) for r in c.execute(sys.stdin.read())]))' "$db"`
+
+// onHostIn runs a shell command on a box of wakewatch.Remotes through its ssh wrapper, stdin given, within providerCall.
+func onHostIn(host string, stdin io.Reader, command string) ([]byte, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	r, ok := wakewatch.Remotes[host]
+	if !ok {
+		return nil, fmt.Errorf("no ssh wrapper for machine %q", host)
+	}
+	args := []string{"-o", "BatchMode=yes"}
+	if r.Target != "" {
+		args = append(args, r.Target)
+	}
+	return run(stdin, filepath.Join(home, strings.TrimPrefix(r.SSH, "~/")), append(args, command)...)
 }
 
 // parseFailedThreads reads `sqlite3 -json` rows of failedQuery; no output is no rows. A row it cannot read is named in
@@ -259,6 +321,34 @@ func tabClaude(t wakewatch.RemoteTab, pid int) (string, error) {
 	return string(out), err
 }
 
+// tabSessionCmd prints the Claude Code session that runs in a tmux tab, as wakewatch.ReadSession reads it: the claude
+// on the tab's terminal, its session file (~/.claude*/sessions/<pid>.json) on one line, its transcript's path, then the
+// transcript's last 60 lines, a line over 200 kB (a pasted image) given as a cut turn entry. Both %s are the tab, checked by
+// tabTarget first. No process named claude on the tab's terminal (it exited, or runs under another name: the screen
+// check still reads that tab) prints nothing: no session. A claude with no session file or transcript exits 3 and says
+// which.
+const tabSessionCmd = `p=$(tmux display-message -p -t '%s' '#{pane_tty}') && [ -n "$p" ] || { echo "no terminal for tab %s" >&2; exit 3; }; ` +
+	`o=$(ps -A -o pid=,tty=,comm=) || { echo "ps failed" >&2; exit 3; }; ` +
+	`pid=$(printf '%%s\n' "$o" | awk -v t="${p#/dev/}" '$2==t && $3=="claude" {print $1; exit}'); ` +
+	`[ -n "$pid" ] || exit 0; ` +
+	`f=$(ls -t ~/.claude*/sessions/$pid.json 2>/dev/null | head -n 1); ` +
+	`[ -n "$f" ] || { echo "no session file for claude $pid" >&2; exit 3; }; ` +
+	`s=$(sed -n 's/.*"sessionId":"\([0-9a-f-]*\)".*/\1/p' "$f"); ` +
+	`[ -n "$s" ] || { echo "no session id in $f" >&2; exit 3; }; ` +
+	`j=$(ls -t ~/.claude*/projects/*/"$s".jsonl 2>/dev/null | head -n 1); ` +
+	`[ -n "$j" ] || { echo "no transcript for session $s" >&2; exit 3; }; ` +
+	`[ -r "$j" ] || { echo "cannot read $j" >&2; exit 3; }; tr -d '\n' < "$f"; echo; echo "$j"; ` +
+	`tail -n 60 "$j" | awk 'length($0) > 200000 {print "{\"type\":\"user\",\"cut\":true}"; next} {print}'`
+
+// tabSession gives the Claude Code session running in a remote tab (wakewatch.ProviderDeps.Session).
+func tabSession(t wakewatch.RemoteTab) (string, error) {
+	if !tabTarget.MatchString(t.Target) {
+		return "", fmt.Errorf("%q is not a tmux session:window", t.Target)
+	}
+	out, err := onBox(t, fmt.Sprintf(tabSessionCmd, t.Target, t.Target))
+	return string(out), err
+}
+
 // sendTab types the text into a remote tab with crius-tsend, which proves it was sent (exit 0 SENT).
 func sendTab(t wakewatch.RemoteTab, text string) error {
 	_, err := run(nil, filepath.Join(store.Home(), "bin", "crius-tsend"), t.Box, t.Target, text)
@@ -289,17 +379,18 @@ func providerDeps(now time.Time) wakewatch.ProviderDeps {
 	home := store.Home()
 	return wakewatch.ProviderDeps{Home: home, Now: now, Threads: failedThreads,
 		Boxes: boxTabs, Tabs: func() ([]wakewatch.RemoteTab, error) { return wakewatch.ReadProviderTabs(home) }, Capture: captureTab,
-		Procs: tabProcs, Claude: tabClaude, SSH: boxSSH, SendThread: sendThread, SendTab: sendTab, SendCrius: send,
+		Procs: tabProcs, Claude: tabClaude, SSH: boxSSH, Session: tabSession, SendThread: sendThread, SendTab: sendTab, SendCrius: send,
 		Post: func(typ, text string) error {
 			return watchdog.PostOn(home, "crius", typ, "crius:watchdog", "crius", now, text)
 		}}
 }
 
-// fixtureDeps reads a folder of recorded data instead: threads.json (sqlite3 -json rows of failedQuery),
-// provider-tabs.txt, one <box>-<session>-<window>.txt screen per tab (`tmux capture-pane -p -e`), now.txt, the sweep's
-// clock for the recording (RFC 3339; the real clock without it), and where a tab has them, its .procs (Procs' answer)
-// and .claude (Claude's answer for any pid). An optional provider-errors.json is the state an earlier look left. The
-// ssh to a box is shown as "ssh <box>". It sends nothing.
+// fixtureDeps reads a folder of recorded data instead: threads.json (sqlite3 -json rows of failedQuery) and any
+// threads-<box>.json (the same rows from that box's T3 store), provider-tabs.txt, one <box>-<session>-<window>.txt
+// screen per tab (`tmux capture-pane -p -e`), now.txt, the sweep's clock for the recording (RFC 3339; the real clock
+// without it), and where a tab has them, its .procs (Procs' answer), .claude (Claude's answer for any pid) and .session
+// (Session's answer). An optional provider-errors.json is the state an earlier look left. The ssh to a box is shown as
+// "ssh <box>". It sends nothing.
 func fixtureDeps(dir string, now time.Time) (wakewatch.ProviderDeps, error) {
 	if b, err := os.ReadFile(filepath.Join(dir, "now.txt")); err == nil {
 		if now, err = time.Parse(time.RFC3339, strings.TrimSpace(string(b))); err != nil {
@@ -350,7 +441,26 @@ func fixtureDeps(dir string, now time.Time) (wakewatch.ProviderDeps, error) {
 			if err != nil {
 				return nil, err
 			}
-			return parseFailedThreads(b)
+			out, err := parseFailedThreads(b)
+			if err != nil {
+				return nil, err
+			}
+			boxes, _ := filepath.Glob(filepath.Join(dir, "threads-*.json")) // only a bad pattern errs, and this one is fixed
+			for _, f := range boxes {
+				b, err := os.ReadFile(f)
+				if err != nil {
+					return nil, err
+				}
+				ths, err := parseFailedThreads(b)
+				if err != nil {
+					return nil, err
+				}
+				for _, th := range ths {
+					th.Env = strings.TrimSuffix(strings.TrimPrefix(filepath.Base(f), "threads-"), ".json")
+					out = append(out, th)
+				}
+			}
+			return out, nil
 		},
 		Boxes: func() ([]wakewatch.BoxTabs, error) { return nil, nil }, // a recording names its tabs in provider-tabs.txt
 		Tabs:  func() ([]wakewatch.RemoteTab, error) { return wakewatch.ReadProviderTabs(home) },
@@ -358,9 +468,16 @@ func fixtureDeps(dir string, now time.Time) (wakewatch.ProviderDeps, error) {
 			s, err := tabFile(t, ".txt")
 			return tabsend.Visible(s), err
 		},
-		Procs:      func(t wakewatch.RemoteTab) (string, error) { return tabFile(t, ".procs") },
-		Claude:     func(t wakewatch.RemoteTab, _ int) (string, error) { return tabFile(t, ".claude") },
-		SSH:        func(t wakewatch.RemoteTab) ([]string, error) { return []string{"ssh", t.Box}, nil },
+		Procs:  func(t wakewatch.RemoteTab) (string, error) { return tabFile(t, ".procs") },
+		Claude: func(t wakewatch.RemoteTab, _ int) (string, error) { return tabFile(t, ".claude") },
+		SSH:    func(t wakewatch.RemoteTab) ([]string, error) { return []string{"ssh", t.Box}, nil },
+		Session: func(t wakewatch.RemoteTab) (string, error) { // a tab with no .session recorded has none to read
+			s, err := tabFile(t, ".session")
+			if errors.Is(err, os.ErrNotExist) {
+				return "", nil
+			}
+			return s, err
+		},
 		SendThread: func(id, text string) error { return none() }, SendTab: func(wakewatch.RemoteTab, string) error { return none() },
 		SendCrius: func(string) error { return none() }, Post: func(string, string) error { return none() },
 	}, nil
@@ -397,7 +514,7 @@ func providerCmd(args []string, w io.Writer) int {
 	}
 	rep, err := wakewatch.ProviderErrors(d)
 	now = d.Now
-	fmt.Fprintf(w, "provider-error sweep %s: %d failed or interrupted T3 thread(s) read, %d remote tab(s) read, %d stopped by a provider error, %d on a prompt, %d asking, %d with unsent text\n",
+	fmt.Fprintf(w, "provider-error sweep %s: %d failed or interrupted T3 thread(s) read, %d remote tab(s) read, %d stopped or died, %d on a prompt, %d asking, %d with unsent text\n",
 		now.Local().Format("2006-01-02 15:04:05"), rep.Threads, rep.Tabs, rep.Stopped, rep.Prompts, rep.Asks, rep.Unsent)
 	for _, a := range rep.Actions {
 		fmt.Fprintln(w, "  "+a)

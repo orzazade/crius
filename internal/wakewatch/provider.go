@@ -51,11 +51,13 @@ const ThreadText = "Crius: your last turn failed on a provider error (%s), not y
 const TabText = "continue: your last turn hit a provider error; carry on and re-arm your waiter"
 
 // FailedThread is a T3 Code thread whose latest run failed or was interrupted, with the newest error item of that run
-// (Class and Message are "" when the run has none).
+// (Class and Message are "" when the run has none). Env is the machine whose T3 holds it: "" the Mac, else a box of
+// Remotes ("legion").
 type FailedThread struct {
 	ID, Title, Project, Run, Status string
 	Ended                           time.Time
 	Class, Message                  string
+	Env                             string
 }
 
 // RemoteTab is a tmux window running Claude Code on another machine: a box named in the playbook's hosts.json
@@ -79,7 +81,8 @@ type BoxTabs struct {
 // saves nothing and only says what it would do. Procs, Claude and SSH are read only to tell Crius how to restart a frozen
 // tab: Procs as in RestartDeps; Claude gives a claude's session file on its box (its path, then its JSON on one line)
 // and its raw command line from /proc on the next (NUL as \x01, newline as \x02; empty without /proc); SSH gives the
-// command that runs a shell line on the tab's box.
+// command that runs a shell line on the tab's box. Session gives the Claude Code session running in a tab, as ReadSession
+// reads it ("" when there is none to read).
 type ProviderDeps struct {
 	Home       string
 	Now        time.Time
@@ -90,6 +93,7 @@ type ProviderDeps struct {
 	Procs      func(RemoteTab) (string, error)
 	Claude     func(t RemoteTab, pid int) (string, error)
 	SSH        func(RemoteTab) ([]string, error)
+	Session    func(RemoteTab) (string, error)
 	SendThread func(id, text string) error
 	SendTab    func(t RemoteTab, text string) error
 	Post       func(typ, text string) error
@@ -167,7 +171,7 @@ func ProviderStop(text string) (line, key string, ok bool) {
 	if typed, _ := Prompt(text); strings.TrimSpace(typed) != "" {
 		return "", "", false
 	}
-	lines := strings.Split(body, "\n")
+	lines := dropIdleCompaction(strings.Split(body, "\n")) // an idle compaction under the stop leaves it a stop
 	for i := len(lines) - 1; i >= 0; i-- {
 		m := replyRe.FindStringSubmatch(lines[i])
 		if m == nil {
@@ -290,8 +294,22 @@ func ProviderErrors(d ProviderDeps) (ProviderReport, error) {
 	}
 
 	threads, err := d.Threads()
-	if err != nil {
-		cannot("the T3 Code threads", err)
+	if err != nil { // each store that could not be read is its own failed look: one box down hides no other
+		errs := []error{err}
+		if j, ok := err.(interface{ Unwrap() []error }); ok {
+			errs = j.Unwrap()
+		}
+		for _, e := range errs {
+			var ee EnvError
+			switch {
+			case errors.As(e, &ee) && ee.Env != "":
+				cannot("the T3 Code threads on "+ee.Env, ee.Err)
+			case errors.As(e, &ee):
+				cannot("the T3 Code threads", ee.Err)
+			default:
+				cannot("the T3 Code threads", e)
+			}
+		}
 	}
 	rep.Threads = len(threads)
 	for _, th := range threads {
@@ -300,7 +318,13 @@ func ProviderErrors(d ProviderDeps) (ProviderReport, error) {
 		if at.IsZero() {
 			at = d.Now
 		}
-		if th.Class == "usage_limit" || !providerError(text) {
+		cured := th.Class != "usage_limit" && providerError(text)
+		if !cured || th.Env != "" { // no carry-on cures it, or the Mac's t3 cannot send one there
+			if th.Status == "failed" || cured {
+				if text := deadRun(d, &st, &rep, th, at); text != "" {
+					say("ALERT", text)
+				}
+			}
 			continue
 		}
 		short := []rune(strings.Join(strings.Fields(text), " "))
@@ -411,6 +435,39 @@ func ProviderErrors(d ProviderDeps) (ProviderReport, error) {
 			}
 			frozen[t.String()] = f
 			continue // a box holding text is no provider stop (ProviderStop wants it empty)
+		}
+		if d.Session != nil {
+			answer, err := d.Session(t)
+			var look SessionLook
+			if err == nil {
+				look, err = ReadSession(answer)
+			}
+			if err != nil {
+				cannot("the session of tab "+t.String(), err)
+			} else if look.Stopped && d.Now.Sub(look.At) >= boxStallAfter {
+				rep.Stopped++
+				k := "session " + t.String() + " " + look.Session + " " + look.At.UTC().Format(time.RFC3339Nano)
+				if _, seen := st.Stops[k]; !seen && toldOfTab(&st, t, look.At) {
+					st.Stops[k] = providerStop{d.Now, "alerted"} // the screen check already said this stop to Crius
+				} else if !seen {
+					st.Stops[k] = providerStop{d.Now, "alerted"}
+					say("ALERT", fmt.Sprintf("tab %s (Claude Code session %s) died on %q at %s and has sat idle %d min since; not restarted: look at it",
+						t, look.Session, look.Line, look.At.Local().Format("2006-01-02 15:04"), int(d.Now.Sub(look.At).Minutes())))
+				} else if d.Dry {
+					rep.Actions = append(rep.Actions, fmt.Sprintf("tab %s still sits on %q since %s (Crius was told)", t, look.Line, look.At.Local().Format("15:04")))
+				}
+				continue // a stop this old is said, never restarted blind
+			} else if d.Dry {
+				said := "no session to read"
+				switch {
+				case look.Stopped:
+					said = fmt.Sprintf("Claude Code session %s died on %q %d min ago (Crius hears at %d min)",
+						look.Session, look.Line, int(d.Now.Sub(look.At).Minutes()), int(boxStallAfter.Minutes()))
+				case look.Session != "":
+					said = fmt.Sprintf("Claude Code session %s read, %s: its last turn did not die on an API Error", look.Session, statusName(look.Status))
+				}
+				rep.Actions = append(rep.Actions, fmt.Sprintf("tab %s: %s", t, said))
+			}
 		}
 		line, key, ok := ProviderStop(screen)
 		if !ok {

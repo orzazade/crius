@@ -61,6 +61,7 @@ type fakeSweep struct {
 	screens    map[string]string
 	procs      map[string]string // Procs' answer by tab
 	claude     map[string]string // Claude's answer by "<tab> <pid>"
+	session    map[string]string // Session's answer by tab; nil: every tab's session is unreadable as "" (none)
 	sendErr    error
 	sentThread []string
 	sentTab    []string
@@ -95,6 +96,16 @@ func (f *fakeSweep) deps(home string, now time.Time) wakewatch.ProviderDeps {
 			return s, nil
 		},
 		SSH: func(t wakewatch.RemoteTab) ([]string, error) { return []string{"ssh", t.Box}, nil },
+		Session: func(t wakewatch.RemoteTab) (string, error) {
+			if f.session == nil {
+				return "", nil
+			}
+			s, ok := f.session[t.String()]
+			if !ok {
+				return "", errors.New("ssh: connect to host 100.117.3.61 port 22: Operation timed out")
+			}
+			return s, nil
+		},
 		SendThread: func(id, text string) error {
 			f.sentThread = append(f.sentThread, id+" | "+text)
 			return f.sendErr
