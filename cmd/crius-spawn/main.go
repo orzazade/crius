@@ -77,6 +77,8 @@ func main() {
 	fresh := flag.Bool("fresh", false, "replace the role's session that runs in a T3 thread: at its turn boundary mark it closed, stop its claude by pid, then start a new session as a plain spawn does (-backend defaults to t3 here): <project> <role> <first prompt…>")
 	backend := flag.String("backend", "cmux", "where a new role runs: cmux (a tab) or t3 (a T3 Code thread); -resume and -move go by where the role's session runs")
 	moveCheck := flag.Bool("move-check", false, "PreToolUse hook for "+configureTool+": hook input on stdin; denies, with the reason, moving a T3 thread that is busy or cannot be read")
+	adoptT := flag.Bool("adopt", false, "file a T3 thread that already runs as a role, without touching it: <project> <role> <thread id>; reads the thread back first")
+	unfiledT := flag.Bool("unfiled", false, "list the roles that posted on a bus in the last 24 h with no role file, and the T3 thread that posted as each (files nothing)")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: crius-spawn [-backend cmux|t3] [-account max|<name>] [-parent id] [-item project#n] <project> <role> <first prompt…>")
 		fmt.Fprintln(os.Stderr, "       crius-spawn -move [-account max|<name>] <project> <role>")
@@ -84,6 +86,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "       crius-spawn -close <project> <role>")
 		fmt.Fprintln(os.Stderr, "       crius-spawn -fresh [-backend cmux|t3] [-account max|<name>] [-parent id] [-item project#n] <project> <role> <first prompt…>")
 		fmt.Fprintln(os.Stderr, "       crius-spawn -move-check < <PreToolUse hook input>")
+		fmt.Fprintln(os.Stderr, "       crius-spawn -adopt <project> <role> <T3 thread id>")
+		fmt.Fprintln(os.Stderr, "       crius-spawn -unfiled")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -93,6 +97,30 @@ func main() {
 			os.Exit(2)
 		}
 		runMoveCheck(store.Home(), os.Stdin, os.Stdout)
+		return
+	}
+	if *adoptT || *unfiledT {
+		want := 3
+		if *unfiledT {
+			want = 0
+		}
+		if flag.NArg() != want || flag.NFlag() != 1 {
+			flag.Usage()
+			os.Exit(2)
+		}
+		var err error
+		if *adoptT {
+			show := func(id string) error { _, _, _, err := showThread(store.Home(), id); return err }
+			err = adopt(store.Home(), flag.Arg(0), flag.Arg(1), flag.Arg(2), show, time.Now(), os.Stdout)
+		} else if user, uerr := os.UserHomeDir(); uerr != nil {
+			err = uerr
+		} else {
+			_, err = listUnfiled(store.Home(), user, time.Now(), 24*time.Hour, os.Stdout)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "crius-spawn:", err)
+			os.Exit(1)
+		}
 		return
 	}
 	d := launch.Deps{
