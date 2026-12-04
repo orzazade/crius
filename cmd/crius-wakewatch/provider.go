@@ -87,16 +87,17 @@ func macFailedThreads() ([]wakewatch.FailedThread, error) {
 }
 
 // remoteFailed runs failedQuery (on stdin) read-only against a box's T3 store and prints its rows as `sqlite3 -json`
-// does. The store is that of the box's one running `t3 serve` (its --base-dir; the Legion's is not ~/.t3), else ~/.t3's.
-// A box with no server and no T3 store within 4 folders of its home prints [] (no T3 there). Two servers, a server whose
-// store is missing, or a store with no server (T3 there is down, so its threads cannot be read live) exit 69. The boxes
-// have no sqlite3 binary, so python3's sqlite3 module reads it, as LoginRemote reads a config already.
-const remoteFailed = `l=$(ps -o args= -u "$(id -u)" | awk '$2=="serve" && $1 ~ /(^|\/)t3$/'); n=$(printf '%s\n' "$l" | grep -c .); ` +
+// does. The store is that of the box's one running `t3 serve`, in its data folder (wakewatch.T3ServeHome: --base-dir,
+// else T3CODE_HOME, else ~/.t3). A box with no server and no T3 store within 4 folders of its home prints [] (no T3
+// there). Two servers, a server whose data folder cannot be settled (T3ServeHome) or whose store is missing, or a store
+// with no server (T3 there is down, so its threads cannot be read live) exit 69. The boxes have no sqlite3 binary, so python3's sqlite3 module reads it, as LoginRemote
+// reads a config already.
+const remoteFailed = wakewatch.T3ServeFind +
 	`[ "$n" -le 1 ] || { echo "want at most one running t3 serve here, found $n" >&2; exit 69; }; ` +
 	`if [ "$n" = 0 ]; then s=$(find "$HOME" -maxdepth 4 -path '*/userdata/statev2.sqlite' 2>/dev/null | head -n 3 | tr '\n' ' '); ` +
 	`[ -z "$s" ] && { echo '[]'; exit 0; }; echo "no t3 serve runs here, but a T3 store does: $s" >&2; exit 69; fi; ` +
-	`d=; set -- $l; while [ $# -gt 0 ]; do case $1 in --base-dir) d=$2;; --base-dir=*) d=${1#*=};; esac; shift; done; ` +
-	`db=${d:-$HOME/.t3}/userdata/statev2.sqlite; ` +
+	wakewatch.T3ServeHome +
+	`db=$d/userdata/statev2.sqlite; ` +
 	`[ -f "$db" ] || { echo "t3 serve runs, but $db is missing" >&2; exit 69; }; ` +
 	`python3 -I -c 'import json,sqlite3,sys
 c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True,timeout=5)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/orzazade/crius/internal/testutil"
 	"github.com/orzazade/crius/internal/wakewatch"
 )
 
@@ -45,8 +46,9 @@ func fakeBin(t *testing.T, scripts map[string]string) string {
 	return bin
 }
 
-// remoteFailed reads the store of the box's running t3 serve (its --base-dir), else ~/.t3's; no T3 there is no rows; a
-// server whose store is missing is loud. The query runs for real through python3's sqlite3 on a store made here.
+// remoteFailed reads the store of the box's running t3 serve (its --base-dir, else its T3CODE_HOME, else ~/.t3); no T3
+// there is no rows; a server whose store is missing is loud. The query runs for real through python3's sqlite3 on a
+// store made here.
 func TestRemoteFailedReadsTheServersStoreReadOnly(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("no python3 here: the boxes have it")
@@ -72,10 +74,11 @@ INSERT INTO orchestration_v2_projection_turn_items VALUES ('t7', 'r3', 'error', 
 		t.Fatalf("%v: %s", err, out)
 	}
 	home := t.TempDir() // no ~/.t3 here
+	proc := t.TempDir() // the box's /proc
 	run := func(ps string) (string, error) {
 		t.Helper()
-		bin := fakeBin(t, map[string]string{"ps": "cat <<'EOF'\n" + ps + "EOF\n", "id": "echo 501\n"})
-		c := exec.Command("bash", "-c", remoteFailed)
+		bin := fakeBin(t, map[string]string{"ps": testutil.FakePS(ps), "id": "echo 501\n"})
+		c := exec.Command("bash", "-c", strings.ReplaceAll(remoteFailed, "/proc/", proc+"/"))
 		c.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + home}
 		c.Stdin = strings.NewReader(failedQuery)
 		out, err := c.Output()
@@ -84,13 +87,25 @@ INSERT INTO orchestration_v2_projection_turn_items VALUES ('t7', 'r3', 'error', 
 		}
 		return strings.TrimSpace(string(out)), err
 	}
-	got, err := run("/opt/t3 serve --host 1.2.3.4 --base-dir " + base + " /work\n/opt/t3 __launcher\n")
-	ths, perr := parseFailedThreads([]byte(got))
-	if err != nil || perr != nil || len(ths) != 1 || ths[0].Title != "Quotes · item 7" || ths[0].Message != "Killed: out of memory." ||
-		ths[0].Class != "transport_error" || ths[0].Project != "Quotes" {
-		t.Fatalf("server's store: %v %v %q %+v", err, perr, got, ths)
+	rows := func(what, got string, err error) {
+		t.Helper()
+		ths, perr := parseFailedThreads([]byte(got))
+		if err != nil || perr != nil || len(ths) != 1 || ths[0].Title != "Quotes · item 7" || ths[0].Message != "Killed: out of memory." ||
+			ths[0].Class != "transport_error" || ths[0].Project != "Quotes" {
+			t.Fatalf("%s: %v %v %q %+v", what, err, perr, got, ths)
+		}
 	}
-	if got, err := run("bash -c x\n"); err != nil || got != "[]" || func() bool { ths, err := parseFailedThreads([]byte(got)); return err != nil || len(ths) != 0 }() {
+	got, err := run("41 /opt/t3 serve --host 1.2.3.4 --base-dir " + base + " /work\n40 /opt/t3 __launcher\n")
+	rows("server's --base-dir", got, err)
+	// 12-05: `t3 up --connect` runs T3 as the systemd service t3code: `t3 serve` with no --base-dir, its data folder in
+	// T3CODE_HOME of its environment. Its --base-dir, when it has one, still wins.
+	testutil.Environ(t, proc, 42, "PATH=/usr/bin", "T3CODE_HOME="+base, "HOME="+home)
+	got, err = run("40 /home/crius/t3/home/runtime/versions/0.1.12/t3 __service-launcher\n42 /home/crius/t3/home/runtime/versions/0.1.12/t3 serve\n")
+	rows("service's T3CODE_HOME", got, err)
+	testutil.Environ(t, proc, 43, "T3CODE_HOME=/nowhere")
+	got, err = run("43 /opt/t3 serve --base-dir " + base + "\n")
+	rows("--base-dir over T3CODE_HOME", got, err)
+	if got, err := run("7 bash -c x\n"); err != nil || got != "[]" || func() bool { ths, err := parseFailedThreads([]byte(got)); return err != nil || len(ths) != 0 }() {
 		t.Errorf("no T3 on the box: %q %v", got, err)
 	}
 	// T3 down on a box that keeps a store (the Legion's is under ~/t3/home): loud, never "no failed threads"
@@ -101,12 +116,31 @@ INSERT INTO orchestration_v2_projection_turn_items VALUES ('t7', 'r3', 'error', 
 	if err := os.WriteFile(filepath.Join(down, "statev2.sqlite"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	testutil.Environ(t, proc, 44, "PATH=/usr/bin")
+	// review P2: a dying process's environment reads empty; with a stale ~/.t3 store there, that must not read it
+	testutil.Put(t, filepath.Join(proc, "48", "environ"), "")
+	stale := filepath.Join(home, ".t3", "userdata")
+	if err := os.MkdirAll(stale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(db, filepath.Join(stale, "statev2.sqlite")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := run("48 /opt/t3 serve\n"); err == nil || !strings.Contains(strings.ReplaceAll(got, proc+"/", "/proc/"), "cannot read /proc/48/environ") {
+		t.Errorf("empty environment: got %q (%v), want exit 69 and cannot read", got, err)
+	}
+	if err := os.RemoveAll(filepath.Join(home, ".t3")); err != nil {
+		t.Fatal(err)
+	}
 	for ps, want := range map[string]string{
-		"bash -c x\n":                             "no t3 serve runs here, but a T3 store does: " + filepath.Join(down, "statev2.sqlite"),
-		"/opt/t3 serve --base-dir=/nowhere\n":     "t3 serve runs, but /nowhere/userdata/statev2.sqlite is missing",
-		"/opt/t3 serve\n/opt/t3 serve --port 2\n": "want at most one running t3 serve here, found 2",
+		"7 bash -c x\n":                                 "no t3 serve runs here, but a T3 store does: " + filepath.Join(down, "statev2.sqlite"),
+		"41 /opt/t3 serve --base-dir=/nowhere\n":        "t3 serve runs, but /nowhere/userdata/statev2.sqlite is missing",
+		"44 /opt/t3 serve\n":                            "t3 serve runs, but " + home + "/.t3/userdata/statev2.sqlite is missing",
+		"45 /opt/t3 serve\n":                            "cannot read /proc/45/environ of the running t3 serve",
+		"41 /opt/t3 serve\n46 /opt/t3 serve --port 2\n": "want at most one running t3 serve here, found 2",
 	} {
 		got, err := run(ps)
+		got = strings.ReplaceAll(got, proc+"/", "/proc/")
 		var ee *exec.ExitError
 		if !errors.As(err, &ee) || ee.ExitCode() != 69 || !strings.Contains(got, want) {
 			t.Errorf("ps %q: got %q (%v), want exit 69 and %q", ps, got, err, want)

@@ -650,15 +650,30 @@ func remoteThreads(home string) (roles []remoteRole, bad []string, err error) {
 }
 
 // T3Remote is the shell line that prints `t3 thread show --json` of thread id on a remote machine. It runs the t3 of the
-// machine's one running `t3 serve`, with that server's own --base-dir: the server is the source of truth, and a t3 run
-// with another data folder finds no server (the Legion's serves /home/crius/t3/home, not ~/.t3). No server, or two, exits
-// 69 and says so. id is checked by threadID first.
+// machine's one running `t3 serve`, with that server's data folder (T3ServeHome): the server is the source of truth, and
+// a t3 run with another data folder finds no server. No server, or two, exits 69 and says so. id is checked by threadID
+// first.
 func T3Remote(id string) string {
-	return `l=$(ps -o args= -u "$(id -u)" | awk '$2=="serve" && $1 ~ /(^|\/)t3$/'); n=$(printf '%s\n' "$l" | grep -c .); ` +
-		`[ "$n" = 1 ] || { echo "want one running t3 serve here, found $n" >&2; exit 69; }; ` +
-		`set -- $l; b=$1; d=; while [ $# -gt 0 ]; do case $1 in --base-dir) d=$2;; --base-dir=*) d=${1#*=};; esac; shift; done; ` +
-		`"$b" thread show ${d:+--base-dir "$d"} --json --messages ` + T3Messages + ` ` + id
+	return T3ServeFind + `[ "$n" = 1 ] || { echo "want one running t3 serve here, found $n" >&2; exit 69; }; ` +
+		T3ServeHome + `"$b" thread show --base-dir "$d" --json --messages ` + T3Messages + ` ` + id
 }
+
+// T3ServeFind is the shell that finds this user's running `t3 serve` processes on a box: l gets their lines (pid, then
+// the command line) and n how many there are.
+const T3ServeFind = `l=$(ps -o pid=,args= -u "$(id -u)" | awk '$3=="serve" && $2 ~ /(^|\/)t3$/'); n=$(printf '%s\n' "$l" | grep -c .); `
+
+// T3ServeHome is the shell that, with l holding one line of T3ServeFind, sets b to that server's t3 and d to its data
+// folder: its --base-dir (either form), else T3CODE_HOME in its environment, else ~/.t3. 12-05: `t3 up --connect` runs
+// T3 as the systemd service t3code, whose `t3 serve` has no --base-dir and finds /home/crius/t3/home only through
+// T3CODE_HOME; reading ~/.t3 there found no store. Each guess it cannot settle exits 69, since ~/.t3 can hold a stale
+// store (the Legion's did): an environment it cannot read or that reads empty (a live process always has one; a dying
+// one reads empty), two different T3CODE_HOME values, or a folder that is not an absolute path (it would resolve
+// against this shell's folder, not the server's).
+const T3ServeHome = `set -f; set -- $l; set +f; p=$1; b=$2; d=; while [ $# -gt 0 ]; do case $1 in --base-dir) d=$2;; --base-dir=*) d=${1#*=};; esac; shift; done; ` +
+	`if [ -z "$d" ]; then e=$(tr '\0' '\n' < /proc/$p/environ) && [ -n "$e" ] || { echo "cannot read /proc/$p/environ of the running t3 serve" >&2; exit 69; }; ` +
+	`d=$(printf '%s\n' "$e" | sed -n 's/^T3CODE_HOME=//p' | sort -u); ` +
+	`[ "$(printf '%s\n' "$d" | grep -c .)" -le 1 ] || { echo "the running t3 serve has more than one T3CODE_HOME:" $d >&2; exit 69; }; d=${d:-$HOME/.t3}; fi; ` +
+	`case $d in /*) ;; *) echo "the running t3 serve's data folder $d is not an absolute path" >&2; exit 69;; esac; `
 
 // T3Messages is how many of a thread's latest messages are read to find its last reply: a reply comes as several
 // assistant messages, and a message sent to the thread may follow it.

@@ -69,3 +69,19 @@ func T3Shown(thread string, active, latest int, msgs ...string) string {
 	return `{"thread":{"threadId":"mcp:` + thread + `","status":"running","activeRunId":` + id(active) + `,"latestRunId":` +
 		id(latest) + `,"pendingRequestCount":0,"updatedAt":"2026-11-19T08:00:00.000Z"},"messages":[` + m + `]}`
 }
+
+// FakePS is the body of a ps that prints lines ("<pid> <command line>" each) as `ps -o pid=,args=` does, and without
+// the pid when the caller does not ask for it (`ps -o args=`).
+func FakePS(lines string) string {
+	return "case \"$*\" in *pid=*) cat ;; *) sed 's/^ *[0-9][0-9]* //' ;; esac <<'EOF'\n" + lines + "EOF\n"
+}
+
+// Environ writes proc/<pid>/environ as Linux keeps a process's environment: NAME=value entries, each ended by a NUL.
+func Environ(t *testing.T, proc string, pid int, vars ...string) {
+	t.Helper()
+	var b []byte
+	for _, v := range vars {
+		b = append(append(b, v...), 0)
+	}
+	Put(t, filepath.Join(proc, strconv.Itoa(pid), "environ"), string(b))
+}

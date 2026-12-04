@@ -138,39 +138,54 @@ func TestARemoteReadFailureWakesCriusOnlyOnTheSecondRunInARow(t *testing.T) {
 	}
 }
 
-// Review: the shell line that reads a thread on another machine runs the one running t3 serve with its own --base-dir
-// (either form), runs without one when the server names none, and fails loud with no server or two.
+// Review: the shell line that reads a thread on another machine runs the one running t3 serve with its data folder: its
+// own --base-dir (either form), else T3CODE_HOME of its environment (12-05: the t3code systemd service has no
+// --base-dir), else ~/.t3. It fails loud with no server, two, or an environment it cannot read.
 func TestT3RemoteRunsTheServersT3WithItsDataFolder(t *testing.T) {
 	bin := t.TempDir()
+	proc := t.TempDir() // the box's /proc
 	testutil.Write(t, filepath.Join(bin, "t3"), "#!/bin/sh\necho \"t3 $*\"\n")
 	if err := os.Chmod(filepath.Join(bin, "t3"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	run := func(ps string) (string, error) {
 		t.Helper()
-		testutil.Write(t, filepath.Join(bin, "ps"), "#!/bin/sh\ncat <<'EOF'\n"+ps+"EOF\n")
+		testutil.Write(t, filepath.Join(bin, "ps"), "#!/bin/sh\n"+testutil.FakePS(ps))
 		if err := os.Chmod(filepath.Join(bin, "ps"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		c := exec.Command("bash", "-c", T3Remote("mcp:abc-1"))
-		c.Env = []string{"PATH=" + bin + ":/usr/bin:/bin"}
+		c := exec.Command("bash", "-c", strings.ReplaceAll(T3Remote("mcp:abc-1"), "/proc/", proc+"/"))
+		c.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=/home/c"}
 		out, err := c.CombinedOutput()
-		return strings.TrimSpace(string(out)), err
+		return strings.ReplaceAll(strings.TrimSpace(string(out)), proc+"/", "/proc/"), err
 	}
 	t3 := filepath.Join(bin, "t3")
+	testutil.Environ(t, proc, 42, "PATH=/usr/bin", "T3CODE_HOME=/home/crius/t3/home", "HOME=/home/crius")
+	testutil.Environ(t, proc, 43, "PATH=/usr/bin")
 	for ps, want := range map[string]string{
-		t3 + " serve --host 1.2.3.4 --base-dir /home/a/t3 /work\n" + t3 + " __process-launcher\nbash -c x\n": "t3 thread show --base-dir /home/a/t3 --json --messages 10 mcp:abc-1",
-		t3 + " serve --base-dir=/home/b\n": "t3 thread show --base-dir /home/b --json --messages 10 mcp:abc-1",
-		t3 + " serve --no-browser /work\n": "t3 thread show --json --messages 10 mcp:abc-1",
+		"41 " + t3 + " serve --host 1.2.3.4 --base-dir /home/a/t3 /work\n40 " + t3 + " __process-launcher\n7 bash -c x\n": "t3 thread show --base-dir /home/a/t3 --json --messages 10 mcp:abc-1",
+		"41 " + t3 + " serve --base-dir=/home/b\n":                "t3 thread show --base-dir /home/b --json --messages 10 mcp:abc-1",
+		"40 " + t3 + " __service-launcher\n42 " + t3 + " serve\n": "t3 thread show --base-dir /home/crius/t3/home --json --messages 10 mcp:abc-1",
+		"42 " + t3 + " serve --base-dir /home/a/t3\n":             "t3 thread show --base-dir /home/a/t3 --json --messages 10 mcp:abc-1",
+		"43 " + t3 + " serve --no-browser /work\n":                "t3 thread show --base-dir /home/c/.t3 --json --messages 10 mcp:abc-1",
 	} {
 		if got, err := run(ps); err != nil || got != want {
 			t.Errorf("ps %q: got %q (%v), want %q", ps, got, err, want)
 		}
 	}
-	for ps, want := range map[string]string{"bash -c x\n": "found 0", t3 + " serve\n" + t3 + " serve --port 2\n": "found 2"} {
+	testutil.Environ(t, proc, 47, "T3CODE_HOME=/home/x", "T3CODE_HOME=/home/y")
+	testutil.Put(t, filepath.Join(proc, "48", "environ"), "") // review P2: a dying process's environment reads empty
+	for ps, want := range map[string]string{
+		"47 " + t3 + " serve\n":                               "the running t3 serve has more than one T3CODE_HOME: /home/x /home/y",
+		"48 " + t3 + " serve\n":                               "cannot read /proc/48/environ of the running t3 serve",
+		"41 " + t3 + " serve --base-dir t3h\n":                "the running t3 serve's data folder t3h is not an absolute path",
+		"7 bash -c x\n":                                       "want one running t3 serve here, found 0",
+		"41 " + t3 + " serve\n46 " + t3 + " serve --port 2\n": "want one running t3 serve here, found 2",
+		"45 " + t3 + " serve\n":                               "cannot read /proc/45/environ of the running t3 serve",
+	} {
 		got, err := run(ps)
 		var ee *exec.ExitError
-		if !errors.As(err, &ee) || ee.ExitCode() != 69 || !strings.Contains(got, "want one running t3 serve here, "+want) {
+		if !errors.As(err, &ee) || ee.ExitCode() != 69 || !strings.Contains(got, want) {
 			t.Errorf("ps %q: got %q (%v), want exit 69 and %q", ps, got, err, want)
 		}
 	}
