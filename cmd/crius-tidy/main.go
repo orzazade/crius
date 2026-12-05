@@ -9,6 +9,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -53,8 +54,13 @@ func main() {
 	// Every file and working folder the owner's processes have open, not only working folders: a session's own
 	// working folder is its project, and a server may run a binary from a scratchpad (review P2).
 	lsof := exec.Command("lsof", "-Fn", "-u", strconv.Itoa(os.Getuid()))
+	lsof2 := exec.Command("lsof", "-Fn", "-u", strconv.Itoa(os.Getuid()))
 	if dry {
-		os.Exit(runScratch(home, scratch, time.Now(), lsof.Output, true, os.Stdout))
+		rc := runScratch(home, scratch, time.Now(), lsof.Output, true, os.Stdout)
+		if drc := runDisk(home, diskRules(home, user, scratch), time.Now(), lsof2.Output, nil, true, os.Stdout); drc != 0 {
+			rc = drc
+		}
+		os.Exit(rc)
 	}
 	ps := exec.Command("ps", "-axww", "-o", "lstart=,args=")
 	ps.Env = append(os.Environ(), "LC_ALL=C")
@@ -62,7 +68,143 @@ func main() {
 	if src := runScratch(home, scratch, time.Now(), lsof.Output, false, os.Stdout); src != 0 {
 		rc = src
 	}
+	if drc := runDisk(home, diskRules(home, user, scratch), time.Now(), lsof2.Output, dockerCLI, false, os.Stdout); drc != 0 {
+		rc = drc
+	}
 	os.Exit(rc)
+}
+
+// diskRule is one kind of build output or leftover that refills the disk (home-cleanup 2026-12-06: Rust build folders
+// held 35 GB, Codex's marketplace backups 3 GB, rollback binaries 1.4 GB, context-mode indexes 4 GB).
+type diskRule struct {
+	name string
+	run  func(now time.Time, open []string, dry bool) (tidy.ScratchResult, error)
+}
+
+func diskRules(home, user, scratch string) []diskRule {
+	return []diskRule{
+		{"rust build folders idle 72 h", func(now time.Time, open []string, dry bool) (tidy.ScratchResult, error) {
+			return tidy.RustTargets([]string{filepath.Join(user, "Projects"), filepath.Join(user, ".t3", "worktrees"), scratch},
+				now, 72*time.Hour, open, dry)
+		}},
+		{"codex marketplace backups older than 72 h", func(now time.Time, open []string, dry bool) (tidy.ScratchResult, error) {
+			return tidy.Stale(filepath.Join(user, ".codex", ".tmp", "marketplaces", "marketplace-backup-*"), now, 72*time.Hour, open, dry)
+		}},
+		{"context-mode project indexes unused 30 days", func(now time.Time, open []string, dry bool) (tidy.ScratchResult, error) {
+			return tidy.Stale(filepath.Join(user, ".context-mode", "projects", "*"), now, 30*24*time.Hour, open, dry)
+		}},
+		{"crius rollback binaries beyond the newest 2 per tool", func(_ time.Time, _ []string, dry bool) (tidy.ScratchResult, error) {
+			return tidy.OldBinaries(filepath.Join(home, "bin"), 2, dry)
+		}},
+	}
+}
+
+// runDisk runs each rule and writes one line per rule; a failed rule goes to the bus as an ALERT. lsof is read as in
+// runScratch: no open-file list means no rule removes anything. docker, when not nil, removes the images no container
+// uses that were pulled or tagged more than 30 days ago; nil (a dry run) only lists them.
+func runDisk(home string, rules []diskRule, now time.Time, lsof func() ([]byte, error), docker func(args ...string) ([]byte, error), dry bool, out io.Writer) int {
+	stamp := now.Format(time.RFC3339)
+	b, err := lsof()
+	if len(b) == 0 {
+		return alert(home, now, out, fmt.Errorf("lsof: %v; no disk rule ran", err))
+	}
+	open := tidy.OpenPaths(b)
+	rc := 0
+	for _, rule := range rules {
+		before, _ := free(home)
+		r, err := rule.run(now, open, dry)
+		after, _ := free(home)
+		verb := "removed"
+		if dry {
+			verb = "dry run, would remove"
+		}
+		fmt.Fprintf(out, "%s %s: %s %d, held %d, kept %d, they held %.1f GB, disk free %+.1f GB\n", stamp, rule.name, verb,
+			len(r.Removed), len(r.Held), r.Kept, float64(r.Bytes)/1e9, float64(after-before)/1e9)
+		for _, p := range r.Removed {
+			fmt.Fprintf(out, "%s %s: %s %s\n", stamp, rule.name, verb, p)
+		}
+		if err != nil {
+			rc = alert(home, now, out, fmt.Errorf("%s: %w", rule.name, err))
+		}
+	}
+	if drc := dockerImages(docker, now, dry, out); drc != nil {
+		rc = alert(home, now, out, drc)
+	}
+	return rc
+}
+
+// dockerBin is Docker Desktop's command line. launchd gives jobs PATH=/usr/bin:/bin:/usr/sbin:/sbin, which does not
+// hold it, so it is named in full (review P2: a bare "docker" was never found and the rule skipped itself every night).
+const dockerBin = "/usr/local/bin/docker"
+
+// dockerCLI runs the docker command line.
+func dockerCLI(args ...string) ([]byte, error) { return exec.Command(dockerBin, args...).Output() }
+
+// dockerImages removes, by tag and without force, the images no container uses that were last pulled or tagged more
+// than 30 days ago; volumes are never touched. Docker not running is said in the log and is not a failure.
+func dockerImages(docker func(args ...string) ([]byte, error), now time.Time, dry bool, out io.Writer) error {
+	stamp := now.Format(time.RFC3339)
+	if docker == nil {
+		fmt.Fprintf(out, "%s docker images: dry run, not checked\n", stamp)
+		return nil
+	}
+	if _, err := docker("info", "--format", "{{.ServerVersion}}"); err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			return fmt.Errorf("docker images: the docker command did not run: %w", err)
+		}
+		fmt.Fprintf(out, "%s docker images: docker is not running, skipped\n", stamp)
+		return nil
+	}
+	ids, err := docker("ps", "-aq", "--no-trunc")
+	if err != nil {
+		return fmt.Errorf("docker ps: %w", err)
+	}
+	var used []string
+	if s := strings.Fields(string(ids)); len(s) > 0 {
+		b, err := docker(append([]string{"inspect", "--format", "{{.Image}}"}, s...)...)
+		if err != nil {
+			return fmt.Errorf("docker inspect containers: %w", err)
+		}
+		used = strings.Fields(string(b))
+	}
+	imgs, err := docker("image", "ls", "-q", "--no-trunc")
+	if err != nil {
+		return fmt.Errorf("docker image ls: %w", err)
+	}
+	if len(strings.Fields(string(imgs))) == 0 {
+		return nil
+	}
+	b, err := docker(append([]string{"image", "inspect", "--format", "{{.Id}} {{.Metadata.LastTagTime}} {{json .RepoTags}}"},
+		strings.Fields(string(imgs))...)...)
+	if err != nil {
+		return fmt.Errorf("docker image inspect: %w", err)
+	}
+	tags, err := tidy.UnusedImages(b, used, now, 30*24*time.Hour)
+	if err != nil {
+		return err
+	}
+	var failed []string
+	for _, t := range tags {
+		if _, err := docker("rmi", t); err != nil {
+			failed = append(failed, t)
+		}
+	}
+	fmt.Fprintf(out, "%s docker images unused 30 days: removed %d of %d: %s\n", stamp, len(tags)-len(failed), len(tags), strings.Join(tags, " "))
+	if len(failed) > 0 {
+		return fmt.Errorf("docker rmi failed for %s", strings.Join(failed, " "))
+	}
+	return nil
+}
+
+// alert writes the failure on out and posts it on Crius's bus; it gives the exit code 1.
+func alert(home string, now time.Time, out io.Writer, err error) int {
+	stamp := now.Format(time.RFC3339)
+	fmt.Fprintf(out, "%s crius-tidy: %v\n", stamp, err)
+	if perr := watchdog.Post(home, now, "crius-tidy: a disk rule failed: "+err.Error()); perr != nil {
+		fmt.Fprintf(out, "%s crius-tidy: the ALERT line was not posted: %v\n", stamp, perr)
+	}
+	return 1
 }
 
 // scratchIdle is how long a session scratchpad stays after its last change.
