@@ -68,7 +68,7 @@ func TestPickTreatsAReadingFromAnEarlierWeekAsUnknown(t *testing.T) {
 	}
 	// As Build reports it: the newest sample's week reset Sat 11-14 14:00, so its next reset (Sat 11-21 14:00) is the soonest.
 	stale := AcctUse{Login: l3, Ended: at("2026-11-14 14:00")}
-	tonight := &Report{Now: now, Accounts: []AcctUse{use(l1, 3, "2026-11-26 02:00"), use(l2, 95, "2026-11-22 09:00"), stale}}
+	tonight := &Report{Now: now, Accounts: []AcctUse{use(l1, 96, "2026-11-26 02:00"), use(l2, 95, "2026-11-22 09:00"), stale}}
 	max2Room := &Report{Now: now, Accounts: []AcctUse{use(l1, 3, "2026-11-26 02:00"), use(l2, 50, "2026-11-22 09:00"), stale}}
 	bothFull := &Report{Now: now, Accounts: []AcctUse{use(l1, 3, "2026-11-26 02:00"), use(l2, 96, "2026-11-22 09:00"),
 		use(l3, 97, "2026-11-28 14:00")}}
@@ -80,19 +80,19 @@ func TestPickTreatsAReadingFromAnEarlierWeekAsUnknown(t *testing.T) {
 		not        []string // none in why or err
 		err        string
 	}{
-		// 11-24: max1 stays held, and max3 takes the session in its work folder, tried as unknown, with no 0% room.
-		{"tonight, personal: max3 unknown holds max1, tried as unknown in its work folder", personal, tonight, "max3", m3,
+		// max1 and max2 full (owner 12-05: max1 is no reserve); max3 takes the session in its work folder, tried as unknown, with no 0% room.
+		{"tonight, personal: max1 and max2 full, max3 tried as unknown in its work folder", personal, tonight, "max3", m3,
 			[]string{"quota unsure (no reading since its week reset Sat 11-14 14:00)", "picked as no measured account has room",
-				"max2 7d 95%", "max1 held back", "no other Max account has a folder under " + personal},
+				"max1 7d 96%", "max2 7d 95%", "no Max account has a folder under " + personal},
 			[]string{"7d 0%", "new week"}, ""},
 		{"tonight, work: max3 is the only one not full, tried as unknown", work, tonight, "max3", m3,
 			[]string{"quota unsure", "no reading since its week reset Sat 11-14 14:00", "picked as no measured account has room",
-				"max2 7d 95%", "max1 held back"},
+				"max1 7d 96%", "max2 7d 95%"},
 			[]string{"7d 0%", "the soonest under"}, ""},
 		{"a measured one with room goes before an unknown one that resets sooner", work, max2Room, "max2", m2,
-			[]string{"7d 50%", "quota unknown: max3", "max1 held back"}, []string{"7d 0%"}, ""},
+			[]string{"7d 50%", "quota unknown: max3"}, []string{"7d 0%"}, ""},
 		{"max2 and max3 measured full: max1", work, bothFull, "max1", wm,
-			[]string{"every other Max account is at its limit (max2 7d 96%, max3 7d 97%)"}, nil, ""},
+			[]string{"passed over: max2 7d 96%, max3 7d 97%"}, nil, ""},
 		{"named: max3 asked for by name is started, said unknown", work, tonight, "max3", m3,
 			[]string{"account max3: quota unsure (no reading since its week reset Sat 11-14 14:00)"},
 			[]string{"7d 0%", "as asked: 7d"}, ""},

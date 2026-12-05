@@ -2416,7 +2416,7 @@ team_logs = []
 artifact_dirs = []
 `
 
-// 11-24 review P2-2: a personal session on max1's personal folder at the limit, with max1 held for max3, which has only
+// 11-24 review P2-2: a personal session on max1's personal folder at the limit, and max3 with room has only
 // a work folder. Pick would start a new one there, but -move cannot resume this session in it (its transcript is under
 // the personal folder): the move NEED says no move, not "pers to max3".
 func TestQuotaLimitNeedNamesNoMoveToAFolderThatCannotSeeTheTranscript(t *testing.T) {
@@ -2450,7 +2450,7 @@ func TestQuotaLimitNeedNamesNoMoveToAFolderThatCannotSeeTheTranscript(t *testing
 }
 
 // 11-24 review: one project with two sessions on max1 at the limit, A in max1's work folder and B in its personal one,
-// max1 held for max3, which has only a work folder. The target was worked out once per project, from the first session,
+// max3 with room has only a work folder. The target was worked out once per project, from the first session,
 // so the NEED said "pers to max3" for both and -move refused B ("cannot see its transcript"). Each folder gets its own.
 func TestQuotaLimitNeedNamesAMovePerTranscriptFolder(t *testing.T) {
 	clock = func() time.Time { return qNow }

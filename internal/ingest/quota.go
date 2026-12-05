@@ -273,6 +273,18 @@ func (r *runner) quotaChecks(tx *sql.Tx) error {
 	if err := r.limitChecks(tx, hosts, p.Accounts, blind); err != nil {
 		return err
 	}
+	// The pace alarm (owner 12-05): every Max account at 95% before the next reset of any, at this pace. Once per that
+	// reset's week, as a NEED to Crius like the 95% one; night work pauses first.
+	// Every account already at its limit is the 95% NEED's news, not a forecast.
+	if out, next, parts, ok := hosts.AllOut(p.Accounts); ok && out.After(hosts.Now) && out.Before(next) {
+		key, err := window(tx, "quota:allout:", next)
+		if err != nil {
+			return err
+		}
+		if err := r.queueLine(tx, key, "NEED", "crius", "crius:lead", quota.AllOutText(out, next, parts)); err != nil {
+			return err
+		}
+	}
 	if rep.Reset.IsZero() || !rep.Reset.After(rep.Now) {
 		return nil
 	}

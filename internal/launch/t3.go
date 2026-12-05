@@ -54,7 +54,7 @@ type t3Thread struct {
 	} `json:"messages"`
 }
 
-// RunT3 starts a role as a T3 Code thread, as Run does in a tab: on the Max account Pick gives (owner 10-28 and 11-19
+// RunT3 starts a role as a T3 Code thread, as Run does in a tab: on the Max account Pick gives (owner 10-28 and 12-05
 // rules, as for a tab), on the T3 provider instance that runs in that account's config folder, in the project's launch
 // folder, titled "<project> · <role>" (T3 gives Claude the title as its session name, so crius-hook files the role),
 // with the role's model, and the provenance tag line alone on the line before the first prompt. It proves the thread

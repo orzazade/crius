@@ -71,7 +71,7 @@ func TestPickAccountReadsTheOtherMachinesWeekAsTheSweepDoes(t *testing.T) {
 			t.Fatal(err)
 		}
 		if name != "max1" {
-			t.Fatalf("max3 is at 96%% on the Legion and max2 at 95%%: want max1 (the reserve, every other account at its limit), got %s: %s", name, why)
+			t.Fatalf("max3 is at 96%% on the Legion and max2 at 95%%: want max1, the only one under 95%%, got %s: %s", name, why)
 		}
 		for _, w := range []string{"max3 7d 96%", "max2 7d 95%", "legion spool read 3 min ago", "thinkpad spool NEVER READ", "UNREAD since", "Operation timed out"} {
 			if !strings.Contains(why, w) {
@@ -86,10 +86,10 @@ func TestPickAccountReadsTheOtherMachinesWeekAsTheSweepDoes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if name == "max1" {
-			t.Fatalf("max3 unknown: max1 stays held, got %s: %s", name, why)
+		if name != "max1" {
+			t.Fatalf("max3 unknown, max1 measured with room: want max1 (owner 12-05: no account is held back), got %s: %s", name, why)
 		}
-		for _, w := range []string{"legion spool NEVER READ", "thinkpad spool NEVER READ"} {
+		for _, w := range []string{"quota unknown: max3", "legion spool NEVER READ", "thinkpad spool NEVER READ"} {
 			if !strings.Contains(why, w) {
 				t.Errorf("why lacks %q: %s", w, why)
 			}

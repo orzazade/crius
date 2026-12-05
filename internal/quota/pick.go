@@ -13,74 +13,41 @@ import (
 // Limit is the 7d share at which crius-spawn stops starting sessions on a Max account (owner 10-28 23:5x).
 const Limit = 95
 
-// Pick is the Max account a new session starts on, the config folder to start it in, and why (owner 10-28 23:5x): of
-// the rows with plan max (want "max"), the one whose week resets soonest, as quota left at a reset is lost, until its
-// 7d share reaches Limit (or the project's pause_at, when lower); or the row named want. A folder counts when it is
-// signed in and its projects/ is root, the persona's transcript folder (an aitch link of the persona's folder); one of
-// another persona only as below, while max1 is held. A row whose newest reading is from a week that has since reset is
-// unknown, like a row no line measured: the reading says nothing about this week, which another machine may have
-// spent (11-21: the Mac read max3 as
-// "a new week, 0%" while the Legion saw it at 96%). An unknown row is picked only when no measured row has room, and why
-// says so. One full (Room) or at the limit is passed over, and when every row is, Pick says which and at what
-// share. With no row that has such a folder and want "max", Pick returns "", and the launch is refused (launch.Run).
+// Pick is the Max account a new session starts on, the config folder to start it in, and why (owner 10-28 23:5x, and
+// 12-05: every Max account is equal, none is held back): of the rows with plan max (want "max"), the one whose week
+// resets soonest, as quota left at a reset is lost, until its 7d share reaches Limit (or the project's pause_at, when
+// lower); or the row named want. A folder counts when it is signed in and its projects/ is root, the persona's
+// transcript folder (an aitch link of the persona's folder). A row whose newest reading is from a week that has since
+// reset is unknown, like a row no line measured: the reading says nothing about this week, which another machine may
+// have spent (11-21: the Mac read max3 as "a new week, 0%" while the Legion saw it at 96%). An unknown row is picked only
+// when no measured row has room, and why says so. One full (Room) or at the limit is passed over, and when every row is,
+// Pick says which and at what share. With no row that has such a folder and want "max", Pick returns "", and the launch
+// is refused (launch.Run).
 //
-// Reserve, max1, comes last (owner 11-19): nothing starts or moves onto it until every other Max row of accounts.toml is
-// at its limit, a row with no folder in this persona included. Until then a pick leaves it out and says so; a row with
-// room takes the session in a folder of another persona when no row but max1 has one of this persona with room (11-24),
-// and a launch that names max1 is refused with the rows that still have room.
+// When no row with a folder of this persona has measured room (each is at its limit, or the only one left is unsure), a
+// row measured with room takes the session in a folder of another persona (11-24: crius, persona personal, had a folder
+// only on max1, and every pick was refused while max3 sat at 44%). The persona's own folder comes first while one of its
+// rows has measured room, as a session in another persona's folder reads that persona's rules.
 func Pick(r *Report, as *Accounts, root, want string, pauseAt int) (name, dir, why string, err error) {
 	if as == nil {
 		as = &Accounts{}
 	}
-	held, full := reserveHeld(r, as)
-	switch {
-	case held == "":
-		name, dir, why, err = pick(r, as, root, want, pauseAt)
-		if name == Reserve && full != "" {
-			why += "; every other Max account is at its limit (" + full + ")"
-		}
+	name, dir, why, err = pick(r, as, root, want, pauseAt)
+	blind := name != "" && strings.Contains(why, PickedBlind)
+	if want != "max" || !errors.Is(err, errAllFull) && !blind {
 		return name, dir, why, err
-	case want == Reserve:
-		return "", "", "", errors.New(held)
-	case want != "max":
-		return pick(r, as, root, want, pauseAt)
 	}
-	rest := &Accounts{}
-	var reserve Acct
-	for _, a := range as.Rows {
-		if a.Name != Reserve {
-			rest.Rows = append(rest.Rows, a)
-		} else {
-			reserve = a
-		}
-	}
-	heldNote := "; " + Reserve + " held back (owner 11-19) until every other Max account is at its limit"
-	name, dir, why, err = pick(r, rest, root, want, pauseAt)
+	n, d, w, e := pick(r, as, anyPersona, want, pauseAt)
 	switch {
-	case name != "":
-		return name, dir, why + heldNote, nil
-	case err != nil && !errors.Is(err, errAllFull):
-		return "", "", "", err // a folder that cannot be read is not "no room" (review 11-24)
+	case e != nil && !errors.Is(e, errAllFull):
+		return "", "", "", e // a folder that cannot be read is not "no room" (review 11-24)
+	case blind && (n == "" || e != nil || strings.Contains(w, PickedBlind)):
+		return name, dir, why, nil // no row anywhere has measured room: the persona's own unsure one
+	case n == "":
+		return "", "", "", err
 	}
-	// No other row has a folder in this persona with room. held says one of them has room, so it takes the session in a
-	// folder of another persona (11-24: max2 took the only other personal folder with it, and every crius pick was
-	// refused while max3 sat at 44%). With no folder of this persona on any row, no pick as before (launch.Run refuses it).
-	if err == nil {
-		if d, err := linked(reserve, root); err != nil {
-			return "", "", "", err
-		} else if d == "" {
-			return "", "", "", nil
-		}
-	}
-	name, dir, why, err = pick(r, rest, anyPersona, want, pauseAt)
-	switch {
-	case err != nil:
-		return "", "", "", fmt.Errorf("%s; %s", held, strings.Replace(err.Error(), "every Max account is at its limit", "every other one is at its limit", 1))
-	case name == "":
-		return "", "", "", errors.New(held)
-	}
-	return name, dir, why + "; no other Max account has a folder under " + root + " with room, so its transcript goes under " +
-		samePath(filepath.Join(dir, "projects")) + heldNote, nil
+	return n, d, w + "; no Max account has a folder under " + root + " with room, so its transcript goes under " +
+		samePath(filepath.Join(d, "projects")), nil
 }
 
 // Sees says whether a session in the config folder dir writes its transcripts under root: dir's projects/ is root, links
@@ -130,51 +97,7 @@ func unknownWeek(v *Report) string { return "no reading since its week reset " +
 // PickedBlind is in Pick's why when it picked an unsure row, as no measured one had room.
 const PickedBlind = "picked as no measured account has room"
 
-// Reserve is the Max account used last (owner 11-19: "nothing moves to or starts on account max1 until max2 and max3
-// are both at their limit").
-const Reserve = "max1"
-
-// reserveHeld says why Reserve may not be picked yet, "" when every other Max row is at its limit (or there is no
-// other, or no Reserve row); full lists those rows with their shares. A row is at its limit as Pick passes one over:
-// full by Room (a 5h window at 100% too), or its 7d share at Limit; a project's lower pause_at pauses that project and
-// puts no account at its limit. A row not signed in, not measured, or unknown (its newest reading is from an earlier
-// week) is not: max1 is the last resort after those too, so it stays held until they are measured at their limit.
-func reserveHeld(r *Report, as *Accounts) (held, full string) {
-	var room, at []string
-	reserve := false
-	for _, a := range as.Rows {
-		if a.Plan != "max" {
-			continue
-		}
-		if a.Name == Reserve {
-			reserve = true
-			continue
-		}
-		v := r.Account(a.Login)
-		switch {
-		case a.Login == "":
-			room = append(room, a.Name+" not signed in")
-		case v == nil || v.Ended.IsZero() && v.Reset.IsZero():
-			room = append(room, a.Name+" quota not measured")
-		case !v.Ended.IsZero():
-			room = append(room, a.Name+" quota unknown ("+unknownWeek(v)+")")
-		default:
-			share := fmt.Sprintf("%s 7d %.0f%%", a.Name, math.Floor(v.SevenPct))
-			if verdict, _ := Room(v); verdict == "full" || v.SevenPct >= Limit {
-				at = append(at, share)
-			} else {
-				room = append(room, share)
-			}
-		}
-	}
-	if !reserve || room == nil {
-		return "", strings.Join(at, ", ")
-	}
-	return fmt.Sprintf("%s is held back (owner 11-19) until every other Max account is at its limit: %s", Reserve,
-		strings.Join(room, ", ")), strings.Join(at, ", ")
-}
-
-// pick is Pick over the rows of as, Reserve treated as any other.
+// pick is Pick over the rows of as, in the persona whose transcript folder is root (anyPersona: any).
 func pick(r *Report, as *Accounts, root, want string, pauseAt int) (name, dir, why string, err error) {
 	limit := 100 // a row asked for by name may spend its last 5% on purpose
 	if want == "max" {
