@@ -2,6 +2,7 @@ package quota
 
 import (
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -12,13 +13,21 @@ import (
 //   - a rate_limit_event of one of its open T3 sessions was read after its newest sample and not filed (skipped or bad);
 //   - or an open T3 session on it ran requests for Gap or longer with no event of its own read, and no T3 session of the
 //     login had an event read since that session's first request (the reader reads nothing).
-// Statusline sessions keep the age rule.
+//
+// Only seven-day events count: one of another window measures no weekly share, so it neither alerts nor shows the reader
+// reads. Statusline sessions keep the age rule.
+// Known gap (review of bd19163, P2): a reader that stops reading while threads that already had an event keep working is
+// told only by the next new thread. No silence limit can tell it: T3 went 5 to 8 h with no event on a login whose threads
+// worked (11-22 to 12-03 store), so a limit short enough to matter would alert in normal running.
 
 // Outcomes of a read event (t3_read) that are not a failure to file.
 const (
 	T3Filed       = "filed"
 	T3OtherWindow = "other window" // an event of another window: no weekly share to file
 )
+
+// IsT3Entry says whether a Stale entry is of the T3 rule (the T3 reader, not a statusline sampler).
+func IsT3Entry(entry string) bool { return strings.Contains(entry, t3Entry) }
 
 // t3Entry marks a Stale entry of the T3 rule, so StaleText says what is wrong.
 const t3Entry = ": T3 "
@@ -37,7 +46,7 @@ type t3Read struct {
 	outcome string
 }
 
-func (r t3Read) filed() bool { return r.outcome == T3Filed || r.outcome == T3OtherWindow }
+func (r t3Read) filed() bool { return r.outcome == T3Filed }
 
 // loadT3 reads the T3 sessions: each session with an event read or a T3 crius-hook record.
 func loadT3(db Querier, ss map[string]*sess) (map[string]*t3Sess, error) {
@@ -67,6 +76,9 @@ func loadT3(db Querier, ss map[string]*sess) (map[string]*t3Sess, error) {
 			return nil, err
 		}
 		s := get(id)
+		if r.outcome == T3OtherWindow {
+			continue // the session is a T3 one all the same
+		}
 		s.reads = append(s.reads, r)
 	}
 	rows.Close()
@@ -140,10 +152,18 @@ func (rep *Report) t3Stale(newest, began map[string]time.Time, judged map[string
 		sort.Strings(ids)
 		name := "max account " + rep.as.Name(l)
 		entry := ""
+		// An unfiled event counts after the newest sample, and never from before the login's week (a skip of last week
+		// would alert from each reset until the first filed event; review of bd19163).
+		since := rep.Now.Add(-week)
+		for _, t := range []time.Time{newest[l], began[l]} {
+			if t.After(since) {
+				since = t
+			}
+		}
 		var unfiled *t3Read
 		for _, sid := range ids {
 			for i, r := range on[l][sid].reads {
-				if !r.filed() && r.ts.After(newest[l]) && (unfiled == nil || r.ts.After(unfiled.ts)) {
+				if !r.filed() && r.ts.After(since) && (unfiled == nil || r.ts.After(unfiled.ts)) {
 					unfiled = &on[l][sid].reads[i]
 				}
 			}
@@ -165,7 +185,7 @@ func (rep *Report) t3Stale(newest, began map[string]time.Time, judged map[string
 			if quiet == nil || readSince(on[l], quiet.first) {
 				continue
 			}
-			entry = name + t3Entry + "sessions ran from " + when(quiet.first) + " with no rate_limit_event read"
+			entry = name + t3Entry + "sessions ran from " + when(quiet.first) + " with no seven-day rate_limit_event read"
 		}
 		rep.Stale = append(rep.Stale, entry)
 		projects := []string{}

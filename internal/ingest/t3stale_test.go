@@ -84,7 +84,7 @@ func TestT3SessionsWithNoEventReadAreStale(t *testing.T) {
 	x := t3Night(t, func(time.Time) string { return "" })
 	x.run()
 	a := grepAlerts(x.alerts(), "quota/max STALE")
-	if len(a) != 1 || !strings.Contains(a[0], "max account max1: T3 sessions ran from Fri 10-16 14:59 with no rate_limit_event read") {
+	if len(a) != 1 || !strings.Contains(a[0], "max account max1: T3 sessions ran from Fri 10-16 14:59 with no seven-day rate_limit_event read") {
 		t.Fatalf("want one STALE alert naming max1's T3 sessions with no event, got %q", x.alerts())
 	}
 	if rep := x.report(); rep.Status != "partial" || len(rep.Stale) != 1 {
@@ -121,5 +121,62 @@ func TestT3SamplesFiledBeforeTheReadTableCountAsRead(t *testing.T) {
 	}
 	if n := x.one("select count(*) from t3_read where outcome = 'filed'"); n != "1" {
 		t.Errorf("t3_read filed rows = %s, want 1 (the sample filed before)", n)
+	}
+}
+
+// Review of bd19163: an event of another window (five-hour) read after the newest sample measures no weekly share, so it
+// is no failure to file, and a bad event line is one; a skip from before the login's week is old news.
+func TestT3EventsOfOtherWindowsAndOldSkipsAreNoAlertButABadLineIs(t *testing.T) {
+	five := func(at time.Time) string {
+		return `[` + at.UTC().Format("2006-01-02T15:04:05.000Z") + `] NTIVE: {"providerSessionId":"provider-session:` +
+			`provider-instance:i-max1:thread:x","event":{"payload":{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":` +
+			`"five_hour","unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1}}},"uuid":"e-5","session_id":"` + sid(1) + `"}}}` + "\n"
+	}
+	for _, c := range []struct {
+		name   string
+		events func(reset time.Time) string
+		alert  string // "" for none
+	}{
+		{"five-hour event", func(reset time.Time) string {
+			return t3Event(qNow.Add(-61*time.Minute), "i-max1", sid(1), "e-1", 0.76, reset) + five(qNow.Add(-10*time.Minute))
+		}, ""},
+		{"skip of last week", func(reset time.Time) string {
+			return t3Event(qNow.Add(-8*24*time.Hour), "i-gone", sid(1), "e-0", 0.2, reset.Add(-7*24*time.Hour))
+		}, ""},
+		{"five-hour events only", func(time.Time) string { return five(qNow.Add(-50 * time.Minute)) },
+			"T3 sessions ran from Fri 10-16 14:59 with no seven-day rate_limit_event read"},
+		{"bad line", func(reset time.Time) string {
+			return t3Event(qNow.Add(-61*time.Minute), "i-max1", sid(1), "e-1", 0.76, reset) +
+				strings.Replace(t3Event(qNow.Add(-10*time.Minute), "i-max1", sid(1), "e-2", 0.77, reset), `"seven_day":{`, `"seven_dax":{`, 1)
+		}, "not filed (bad line: no seven_day utilization and resetsAt)"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			x := t3Night(t, c.events)
+			x.run()
+			a := grepAlerts(x.alerts(), "quota/max STALE")
+			switch {
+			case c.alert == "" && len(a) != 0:
+				t.Errorf("want no STALE alert, got %q", a)
+			case c.alert != "" && (len(a) != 1 || !strings.Contains(a[0], c.alert)):
+				t.Errorf("want one STALE alert with %q, got %q", c.alert, a)
+			}
+		})
+	}
+}
+
+// A statusline session working unmeasured on the same login as a quiet T3 thread keeps the age rule.
+func TestAStatuslineSessionNextToT3ThreadsKeepsTheAgeRule(t *testing.T) {
+	x := t3Night(t, func(reset time.Time) string {
+		return t3Event(qNow.Add(-61*time.Minute), "i-max1", sid(1), "e-1", 0.76, reset)
+	})
+	l1 := x.signIn(filepath.Join(x.root, "cfg-max1"), "u-fake-1") // the same login t3Night signed in
+	x.session("personal", sid(2), "/work/demo", "", qNow.Add(-70*time.Minute), qNow.Add(-2*time.Minute))
+	s := sampleAt(sid(2), qNow.Add(-70*time.Minute), 76, qNow.Add(3*24*time.Hour))
+	s.Login = l1
+	x.spool(s)
+	x.run()
+	a := grepAlerts(x.alerts(), "quota/max STALE")
+	if len(a) != 1 || !strings.Contains(a[0], "max account max1: newest current-epoch sample") {
+		t.Fatalf("want the age rule's STALE for max1, got %q", a)
 	}
 }

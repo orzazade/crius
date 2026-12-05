@@ -379,9 +379,13 @@ func (r *runner) pauseChecks(tx *sql.Tx, rep *quota.Report, as *quota.Accounts) 
 					old += ": unknown, not room"
 				}
 			}
+			sampler := "the statusline sampler"
+			if quota.IsT3Entry(st) {
+				sampler = "the T3 quota reader"
+			}
 			if err := r.queueLine(tx, "quota:blind:"+p.slug+":"+st, "NEED", "crius", "crius:lead", fmt.Sprintf(
 				"quota guard for %s is blind: the Max 7d share is stale (%s%s), so it cannot tell whether %s reached its "+
-					"%d%% pause; check the statusline sampler", p.slug, st, old, p.slug, p.pauseAt)); err != nil {
+					"%d%% pause; check %s", p.slug, st, old, p.slug, p.pauseAt, sampler)); err != nil {
 				return err
 			}
 		}
