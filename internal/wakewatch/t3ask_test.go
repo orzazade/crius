@@ -243,3 +243,24 @@ func TestABoxAskAnsweredInItsThreadMakesNoRow(t *testing.T) {
 		t.Fatalf("an ask answered in its thread made a row: %+v", rows)
 	}
 }
+
+// 12-06 01:01 live: m1's new ask (start a VM) was "held: its NEED-OWNER q202", an older ask Crius had closed hours
+// before. T3 gives a thread's last change in UTC; the queue's stamps are local time, and the two were compared as text,
+// so on the Mac (+04) the 00:28 ask read as 20:28, before q202 was answered. A hold comes only from the same turn.
+func TestABoxAskIsNotHeldByAnOlderClosedNeedOwnerWhenT3GivesUTC(t *testing.T) {
+	saved := time.Local
+	time.Local = time.FixedZone("+04", 4*60*60)
+	defer func() { time.Local = saved }()
+	now := time.Date(2026, 12, 6, 1, 1, 0, 0, time.Local)
+	home := askHome(t, "shop:m1 legion mcp:m1\n",
+		now.Add(-3*time.Hour).Format("2006-01-02T15:04")+" NEED-OWNER shop:m1 -> crius:lead — which ticket for the access fix\n"+
+			now.Add(-2*time.Hour).Format("2006-01-02T15:04")+" DECISION crius:lead -> shop:m1 — [queue q1] owner: the open one\n")
+	f := &fake{threads: map[string]T3Thread{"legion/mcp:m1": {Status: "completed", Updated: now.Add(-33 * time.Minute).UTC(),
+		LastReply: "Blocked only on the test VM: someone has to start it (the owner, or Monday's auto-start). ❓"}}}
+	runOnce(t, home, f, now)
+	rows := threadRows(t, home, now)
+	if len(rows) != 1 || rows[0].State != ownerqueue.Open || !strings.Contains(rows[0].Do, "start it") {
+		held, _ := ownerqueue.ScreenHeld(home, now)
+		t.Fatalf("want the new ask as an open row, got %+v; held %q", rows, held)
+	}
+}
