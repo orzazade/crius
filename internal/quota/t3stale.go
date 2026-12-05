@@ -1,0 +1,200 @@
+package quota
+
+import (
+	"sort"
+	"time"
+)
+
+// T3 threads have no statusline: their samples are the rate_limit_events T3 logs, and T3 logs one only now and then
+// (12-05: none from 21:27 to 22:29 while max1's threads worked, so "newest current-epoch sample 21:27" woke Crius at 22:28
+// for nothing). A login whose unmeasured requests all come from T3 sessions is therefore not judged by the age of its
+// newest sample. It is stale when the T3 reader is not measuring:
+//   - a rate_limit_event of one of its open T3 sessions was read after its newest sample and not filed (skipped or bad);
+//   - or an open T3 session on it ran requests for Gap or longer with no event of its own read, and no T3 session of the
+//     login had an event read since that session's first request (the reader reads nothing).
+// Statusline sessions keep the age rule.
+
+// Outcomes of a read event (t3_read) that are not a failure to file.
+const (
+	T3Filed       = "filed"
+	T3OtherWindow = "other window" // an event of another window: no weekly share to file
+)
+
+// t3Entry marks a Stale entry of the T3 rule, so StaleText says what is wrong.
+const t3Entry = ": T3 "
+
+// t3Sess is a T3 session: its login by its crius-hook record ("" when none is known), the events read for it by time,
+// and its requests.
+type t3Sess struct {
+	login       string
+	reads       []t3Read
+	first, last time.Time
+	project     string
+}
+
+type t3Read struct {
+	ts      time.Time
+	outcome string
+}
+
+func (r t3Read) filed() bool { return r.outcome == T3Filed || r.outcome == T3OtherWindow }
+
+// loadT3 reads the T3 sessions: each session with an event read or a T3 crius-hook record.
+func loadT3(db Querier, ss map[string]*sess) (map[string]*t3Sess, error) {
+	out := map[string]*t3Sess{}
+	get := func(id string) *t3Sess {
+		if out[id] == nil {
+			out[id] = &t3Sess{}
+			if s := ss[id]; s != nil {
+				out[id].first, out[id].last, out[id].project = s.first, s.last, s.project(s.last)
+			}
+		}
+		return out[id]
+	}
+	rows, err := db.Query("select session, ts, outcome from t3_read order by ts")
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id, ts string
+		var r t3Read
+		if err := rows.Scan(&id, &ts, &r.outcome); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if r.ts, err = parseTS(ts); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		s := get(id)
+		s.reads = append(s.reads, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if rows, err = db.Query("select session, login from t3_session"); err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, login string
+		if err := rows.Scan(&id, &login); err != nil {
+			return nil, err
+		}
+		get(id).login = login
+	}
+	return out, rows.Err()
+}
+
+// onlyT3 says whether every session with a request on login l more than Gap after last (unmeasured) is a T3 session.
+func (rep *Report) onlyT3(l string, last time.Time) bool {
+	n := 0
+	for sid, t := range rep.maxSess[l] {
+		if t.Sub(last) <= Gap {
+			continue
+		}
+		if rep.t3[sid] == nil {
+			return false
+		}
+		n++
+	}
+	return n > 0
+}
+
+// t3Stale adds the Stale entries of the T3 rule (top of file) for every login not judged by the age rule. began is each
+// login's week start, newest its newest sample of the current window.
+func (rep *Report) t3Stale(newest, began map[string]time.Time, judged map[string]bool) {
+	on := map[string]map[string]*t3Sess{} // per login: its open T3 sessions
+	add := func(l, sid string, s *t3Sess) {
+		if l == "" || rep.Now.Sub(s.last) > Gap || s.last.Before(began[l]) {
+			return
+		}
+		if on[l] == nil {
+			on[l] = map[string]*t3Sess{}
+		}
+		on[l][sid] = s
+	}
+	for sid, s := range rep.t3 {
+		add(s.login, sid, s)
+	}
+	for l, by := range rep.maxSess {
+		for sid := range by {
+			if s := rep.t3[sid]; s != nil {
+				add(l, sid, s)
+			}
+		}
+	}
+	logins := make([]string, 0, len(on))
+	for l := range on {
+		if !judged[l] {
+			logins = append(logins, l)
+		}
+	}
+	sort.Strings(logins)
+	for _, l := range logins {
+		ids := make([]string, 0, len(on[l]))
+		for sid := range on[l] {
+			ids = append(ids, sid)
+		}
+		sort.Strings(ids)
+		name := "max account " + rep.as.Name(l)
+		entry := ""
+		var unfiled *t3Read
+		for _, sid := range ids {
+			for i, r := range on[l][sid].reads {
+				if !r.filed() && r.ts.After(newest[l]) && (unfiled == nil || r.ts.After(unfiled.ts)) {
+					unfiled = &on[l][sid].reads[i]
+				}
+			}
+		}
+		if unfiled != nil {
+			at := "none"
+			if !newest[l].IsZero() {
+				at = when(newest[l])
+			}
+			entry = name + t3Entry + "rate_limit_events read after the newest sample " + at + " not filed (" + clip(unfiled.outcome, 60) + ")"
+		} else {
+			var quiet *t3Sess // the earliest open session with no event read that ran Gap or longer
+			for _, sid := range ids {
+				if s := on[l][sid]; len(s.reads) == 0 && !s.first.IsZero() && s.last.Sub(s.first) >= Gap &&
+					(quiet == nil || s.first.Before(quiet.first)) {
+					quiet = s
+				}
+			}
+			if quiet == nil || readSince(on[l], quiet.first) {
+				continue
+			}
+			entry = name + t3Entry + "sessions ran from " + when(quiet.first) + " with no rate_limit_event read"
+		}
+		rep.Stale = append(rep.Stale, entry)
+		projects := []string{}
+		seen := map[string]bool{}
+		for _, sid := range ids {
+			if p := on[l][sid].project; !seen[p] {
+				seen[p] = true
+				if p == "" {
+					p = "unknown"
+				}
+				projects = append(projects, p)
+			}
+		}
+		sort.Strings(projects)
+		if rep.StaleProjects == nil {
+			rep.StaleProjects = map[string][]string{}
+		}
+		rep.StaleProjects[entry] = projects
+	}
+}
+
+// readSince says whether any of the sessions had an event read at or after t.
+func readSince(by map[string]*t3Sess, t time.Time) bool {
+	for _, s := range by {
+		for _, r := range s.reads {
+			if !r.ts.Before(t) {
+				return true
+			}
+		}
+	}
+	return false
+}

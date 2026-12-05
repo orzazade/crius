@@ -89,6 +89,13 @@ create table if not exists account_seen (
 create index if not exists account_seen_session on account_seen (session, ts);
 -- Every transcript line that names the session's organization (Claude Code's credential_org attachment). The
 -- quota report learns each organization's account from the sessions the statusline measured (Crius 10-17 07:17).
+-- Every rate_limit_event the T3 quota reader read with a session id, and what became of it: 'filed', 'other window' (an
+-- event of another window, no weekly share), else why it was not filed. A T3 session's stale check reads it (quota).
+create table if not exists t3_read (source_key text primary key, session text not null, ts text not null, outcome text not null);
+create index if not exists t3_read_session on t3_read (session, ts);
+-- Each session whose newest crius-hook record is in a T3 thread and whose config folder is in a Max row signed into a
+-- login: that login. Rewritten by each T3 quota read, so a T3 session with no event read is still known (quota).
+create table if not exists t3_session (session text primary key, login text not null);
 create table if not exists org_seen (source_key text primary key, session text not null, ts text not null, org text not null);
 create index if not exists org_seen_session on org_seen (session, ts);
 create table if not exists source_run (

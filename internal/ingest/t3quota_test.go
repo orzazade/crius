@@ -406,9 +406,11 @@ func TestAStaleLineIsCoveredByAFreshSampleOfTheSameLogin(t *testing.T) {
 	}
 }
 
-// Both sources old while requests run: the guard is blind, and says so, naming the login (silent success is the worst bug).
+// Both sources old while a statusline session's requests run: the guard is blind, and says so, naming the login (silent
+// success is the worst bug). Until 12-05 the working session here was the T3 one: that is a quiet T3 stretch, judged by
+// the T3 rule (t3stale_test.go), as T3 logs an event only now and then.
 func TestBothSourcesStaleIsStillStale(t *testing.T) {
-	x, _ := staleCase(t, "t3", "statusline", qNow.Add(-50*time.Minute))
+	x, _ := staleCase(t, "statusline", "t3", qNow.Add(-50*time.Minute))
 	x.run()
 	if a := grepAlerts(x.alerts(), "quota/max STALE"); len(a) != 1 || !strings.Contains(a[0], "max account max1: newest current-epoch sample") {
 		t.Fatalf("want one STALE alert naming max1, got %q", x.alerts())

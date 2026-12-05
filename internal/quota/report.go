@@ -52,7 +52,10 @@ type Report struct {
 	maxBy        map[string]map[string]time.Time
 	as           *Accounts
 	personaStale bool
-	LastKind     string
+	// maxSess: per login, per session, its newest Max request; t3: the T3 sessions (t3_read, t3_session), for loginStale.
+	maxSess  map[string]map[string]time.Time
+	t3       map[string]*t3Sess
+	LastKind string
 	// SevenAt and FiveAt: the newest measurement showing SevenPct and FivePct. A share only rises within its window,
 	// so a lower reading is an older one; a measurement is a line that came with a response (one from before that
 	// mark: not a heartbeat, which repeats a session's last values).
@@ -747,9 +750,14 @@ func Build(db Querier, p Projects, now time.Time) (*Report, error) {
 		return nil, err
 	}
 	shares, entWeek, entDay := map[string]float64{}, map[string]float64{}, map[string]float64{}
-	newestOpen := map[string]time.Time{}       // per persona: newest request of a session not on a known Max login
-	newestMax := map[string]time.Time{}        // per login ("" when its line names none): newest Max request
-	maxBy := map[string]map[string]time.Time{} // per login, per project: newest Max request
+	t3, err := loadT3(db, ss)
+	if err != nil {
+		return nil, err
+	}
+	maxSess := map[string]map[string]time.Time{} // per login, per session: newest Max request
+	newestOpen := map[string]time.Time{}         // per persona: newest request of a session not on a known Max login
+	newestMax := map[string]time.Time{}          // per login ("" when its line names none): newest Max request
+	maxBy := map[string]map[string]time.Time{}   // per login, per project: newest Max request
 	unknown := map[string]bool{}
 	for rows.Next() {
 		var sid, ts string
@@ -827,6 +835,12 @@ func Build(db Querier, p Projects, now time.Time) (*Report, error) {
 			if t.After(maxBy[l][project]) {
 				maxBy[l][project] = t
 			}
+			if maxSess[l] == nil {
+				maxSess[l] = map[string]time.Time{}
+			}
+			if t.After(maxSess[l][sid]) {
+				maxSess[l][sid] = t
+			}
 		}
 	}
 	rows.Close()
@@ -860,6 +874,7 @@ func Build(db Querier, p Projects, now time.Time) (*Report, error) {
 	// login whose newest request came before its week began has no session open in that week: nothing to sample
 	// (live 10-29 00:06: max1 reset at 00:00 after its sessions had moved to max2 and max3).
 	rep.newestMax, rep.maxBy, rep.as, rep.personaStale = newestMax, maxBy, p.Accounts, len(rep.Stale) > 0
+	rep.maxSess, rep.t3 = maxSess, t3
 	rep.loginStale(newest)
 	if rep.LastSample.IsZero() {
 		rep.Reasons = append(rep.Reasons, "no quota sample yet")
@@ -1224,6 +1239,10 @@ func (v Violation) text(n int) string {
 
 // StaleText is the alert for one stale entry of Report.Stale (design §5).
 func StaleText(entry string) string {
+	if strings.Contains(entry, t3Entry) {
+		return "quota/max STALE: the T3 quota reader is not measuring (" + clip(entry, 160) +
+			"); see \"T3 quota\" in ~/.crius/logs/ingest.log and T3's provider logs"
+	}
 	return "quota/max STALE: requests ran over 45 min after the statusline sampler's last line (" +
 		clip(entry, 80) + "); is crius-statusline in that persona's statusLine and working?"
 }
@@ -1266,6 +1285,8 @@ func (rep *Report) loginStale(newest map[string]time.Time) {
 		}
 	}
 	sort.Strings(logins)
+	judged := map[string]bool{} // the logins given an entry by the statusline rule
+	defer func() { rep.t3Stale(newest, began, judged) }()
 	for _, l := range logins {
 		name, last := "max account", newest[l]
 		if l != "" {
@@ -1284,6 +1305,10 @@ func (rep *Report) loginStale(newest map[string]time.Time) {
 		if rep.newestMax[l].Sub(last) <= Gap { // no request of the login went unmeasured for longer than Gap
 			continue
 		}
+		if rep.onlyT3(l, last) { // T3 logs an event only now and then (12-05 22:28): t3Stale judges them
+			continue
+		}
+		judged[l] = true
 		at := "none"
 		if !last.IsZero() {
 			at = when(last)

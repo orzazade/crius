@@ -97,6 +97,16 @@ func (r *runner) ingestT3Quota() {
 		r.warn(true, "T3 quota logs not read: T3 provider instances: %v", err)
 		return
 	}
+	// A store from before t3_read: the T3 samples filed are events read and filed, else every open thread reads "no
+	// event read" (once, while the table is empty).
+	if err := r.inTx(func(tx *sql.Tx) error {
+		_, err := tx.Exec("insert or ignore into t3_read (source_key, session, ts, outcome) select source_key, session, ts, ?"+
+			" from quota where sample_kind = 't3' and session is not null and not exists (select 1 from t3_read)", quota.T3Filed)
+		return err
+	}); err != nil {
+		r.warn(true, "T3 quota: the samples filed before t3_read: %v", err)
+		return
+	}
 	pl := &t3Placer{dir: filepath.Join(r.home, "sessions"), as: as, insts: insts, seen: map[string]t3Place{}}
 	skipped := map[string]int{}
 	for _, e := range entries {
@@ -121,6 +131,7 @@ func (r *runner) ingestT3Quota() {
 			skipped[k] += n
 		}
 	}
+	r.t3Sessions(pl)
 	if len(skipped) == 0 {
 		return
 	}
@@ -132,6 +143,38 @@ func (r *runner) ingestT3Quota() {
 	}
 	sort.Strings(reasons)
 	r.warn(false, "T3 quota: %d samples filed, %d skipped, no login known (%s)", r.st.T3Samples, n, strings.Join(reasons, ", "))
+}
+
+// t3Sessions rewrites t3_session from the crius-hook records: each session whose newest record is in a T3 thread, with
+// the login of its config folder's Max row. The stale check needs it for threads with no event read at all (a broken
+// reader), which no sample places. A records folder it cannot read keeps the old rows and is said, never "no T3 session".
+func (r *runner) t3Sessions(pl *t3Placer) {
+	states, err := sessionstate.List(pl.dir)
+	switch {
+	case errors.Is(err, sessionstate.ErrDamaged): // the others are given; a damaged one's events are said as unplaced
+		r.warn(false, "T3 sessions: %v", err)
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		r.warn(true, "T3 sessions not read from the crius-hook records: %v", err)
+		return
+	}
+	if err := r.inTx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("delete from t3_session"); err != nil {
+			return err
+		}
+		for _, s := range states {
+			a := pl.as.Dir(s.Config)
+			if s.Thread == "" || s.Config == "" || a == nil || a.Plan != "max" || a.Login == "" {
+				continue
+			}
+			if _, err := tx.Exec("insert or replace into t3_session (session, login) values (?,?)", r.text(s.SessionID),
+				r.text(a.Login)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		r.warn(true, "T3 sessions: %v", err)
+	}
 }
 
 // t3File is what one file's read found; it counts only once its transaction commits.
@@ -224,15 +267,34 @@ func (r *runner) t3QuotaFile(tx *sql.Tx, path string, pl *t3Placer, f *t3File) e
 		if p.Type != "rate_limit_event" {
 			return nil // another event that only names it (a message quoting the word)
 		}
+		id := p.UUID
+		if id == "" {
+			id = sha1Hex(raw)
+		}
+		key := "t3quota:" + sha1Hex([]byte(p.SessionID + " " + id))[:16]
+		_, plainErr := sessionstate.Path(pl.dir, p.SessionID)
+		// Each event read of a session is kept with what became of it, so the stale check tells a quiet thread from a
+		// reader that reads but does not file (quota loginStale).
+		read := func(outcome string) error {
+			if plainErr != nil {
+				return nil // no session to keep it for: the line is said as bad, or is another window's
+			}
+			_, err := tx.Exec("insert or ignore into t3_read (source_key, session, ts, outcome) values (?,?,?,?)",
+				key, r.text(p.SessionID), at.UTC().Format(time.RFC3339), outcome)
+			return err
+		}
 		w, ok := p.Info.Windows["seven_day"]
 		switch {
 		case !ok && p.Info.Type != "" && p.Info.Type != "seven_day":
 			f.skipped["not a seven-day event"]++ // another window's event: it gives no weekly share
-			return nil
+			return read(quota.T3OtherWindow)
 		case !ok || w.Utilization == nil || w.ResetsAt == nil || *w.Utilization < 0 || *w.ResetsAt <= 0:
+			if err := read("bad line: no seven_day utilization and resetsAt"); err != nil {
+				return err
+			}
 			return bad("no seven_day utilization and resetsAt")
 		}
-		if _, err := sessionstate.Path(pl.dir, p.SessionID); err != nil {
+		if plainErr != nil {
 			return bad("session id is not a plain name")
 		}
 		inst := ""
@@ -242,13 +304,11 @@ func (r *runner) t3QuotaFile(tx *sql.Tx, path string, pl *t3Placer, f *t3File) e
 		place := pl.place(p.SessionID, inst, r)
 		if place.skip != "" {
 			f.skipped[place.skip]++
-			return nil
+			return read(place.skip)
 		}
-		id := p.UUID
-		if id == "" {
-			id = sha1Hex(raw)
+		if err := read(quota.T3Filed); err != nil {
+			return err
 		}
-		key := "t3quota:" + sha1Hex([]byte(p.SessionID + " " + id))[:16]
 		// A fraction: 0.15 is 15%. Whole percent, as the statusline gives it, so one share from both sources is one value.
 		pct := math.Round(*w.Utilization * 100)
 		res, err := tx.Exec("insert or ignore into quota (source_key, ts, account, session, persona, epoch, five_hour_pct,"+
