@@ -372,22 +372,28 @@ func waitingOn(d Deps, procs func() ([]Proc, error), ss []Session, sesErr error,
 	return waitingUnder(d, ps, pids, who, lastReply, since)
 }
 
-// threadClaudes gives the pids of thread id's claudes in a box's process list (RemoteProcs): each process whose
-// environment names the thread and whose parent's does not (T3 starts the claude with it, and its children inherit it).
-func threadClaudes(ps []Proc, id string) map[int]bool {
-	in := map[int]bool{}
+// threadClaudes gives the pids of thread id's claudes in a box's process list (RemoteProcs): each child of a `t3 serve`
+// whose environment names the thread (T3 starts the claude with it, and its children inherit it). A process left to
+// init when its claude died (a waiter, a Bash task) still names the thread but is no claude: it holds nothing (review
+// P1-1). err names a child of a `t3 serve` whose environment could not be read: a failed look, never "no claude".
+func threadClaudes(ps []Proc, id string) (pids map[int]bool, err error) {
+	serve := map[int]bool{}
 	for _, p := range ps {
-		if p.Thread == id {
-			in[p.PID] = true
+		if w := strings.Fields(p.Command); len(w) >= 2 && filepath.Base(w[0]) == "t3" && w[1] == "serve" {
+			serve[p.PID] = true
 		}
 	}
-	pids := map[int]bool{}
+	pids = map[int]bool{}
 	for _, p := range ps {
-		if p.Thread == id && !in[p.PPID] {
+		switch {
+		case !serve[p.PPID]:
+		case p.EnvUnread:
+			return nil, fmt.Errorf("the environment of pid %d (%.60s), started by t3 serve, could not be read", p.PID, p.Command)
+		case p.Thread == id:
 			pids[p.PID] = true
 		}
 	}
-	return pids
+	return pids, nil
 }
 
 // waitingUnder is waitingOn once the role's live claude pids and the process list they run in (the Mac's, or a box's

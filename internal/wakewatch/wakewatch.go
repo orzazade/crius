@@ -148,6 +148,8 @@ type Proc struct {
 	// Thread is the T3 Code thread named by T3CODE_THREAD_ID in its environment: read only on a box (RemoteProcs), where
 	// T3 starts each thread's claude with it and the claude's children inherit it.
 	Thread string
+	// EnvUnread: on a box, its environment could not be read, so Thread says nothing of it (BoxProcs).
+	EnvUnread bool
 }
 
 // Workspace is one cmux workspace: Named is false while it shows a default title, and Color is "" when none is set.

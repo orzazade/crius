@@ -2,10 +2,13 @@ package wakewatch
 
 import (
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/orzazade/crius/internal/testutil"
 )
 
 // 12-05 (FU-REMOTE-WAIT-HOLD): quotes:m1, a T3 thread on the Legion, woke Crius 3 times in one evening (17:4x, 22:2x,
@@ -169,5 +172,55 @@ func TestT3RemoteDrySaysTheBoxHold(t *testing.T) {
 	lines, failed = T3RemoteDry(f.deps(home, t0))
 	if all = strings.Join(lines, "\n"); !failed || !strings.Contains(all, "mcp:m1 on legion: box hold: could not read legion thread mcp:m1: ssh: Connection refused") {
 		t.Fatalf("want a failed dry run naming the box read, got failed=%v:\n%s", failed, all)
+	}
+}
+
+// Review P1-1: when m1's claude dies, its waiter's shell is left to init and still names the thread; it is no claude, so
+// the thread is not held and Crius hears its job may be gone.
+func TestABoxWaiterLeftByADeadClaudeHoldsNothing(t *testing.T) {
+	home := remoteHome(t, "quotes:m1 legion mcp:m1\n")
+	orphan := slices.Clone(boxWaiter)
+	orphan[0].PPID = 1
+	f := boxFake("Posted m1-r4 to the lead. ⏳ waiting on the bus for the lead's next word (waiter pid 560002)", 50*time.Minute, orphan...)
+	f.boxProcs["legion"] = slices.DeleteFunc(f.boxProcs["legion"], func(p Proc) bool { return p.PID == 548524 || p.PID == 548525 })
+	runOnce(t, home, f, t0)
+	w := t3Wakes(f, "mcp:m1")
+	if len(w) != 1 || !strings.Contains(w[0], "its job may be gone") || !strings.Contains(w[0], "no live claude of it was found on legion") {
+		t.Fatalf("want one 'job may be gone' wake, got %q (all: %q)", w, f.sent)
+	}
+}
+
+// Review P2-1: with its waiter live, a line to it that its waiter should have woken it for ends the hold, as on the Mac,
+// even while a Bash task of its own runs on the box.
+func TestABoxJobDoesNotHoldAThreadItsWaiterFailedToWake(t *testing.T) {
+	home := remoteHome(t, "quotes:m1 legion mcp:m1\n")
+	f := boxFake("Posted m1-r4 to the lead. ⏳ waiting on the bus for the lead's next word (waiter pid 560002)", 50*time.Minute,
+		append(slices.Clone(boxWaiter), boxJob...)...)
+	testutil.Write(t, filepath.Join(home, "bus", "quotes.log"), stamp(t0.Add(-40*time.Minute))+" READY quotes:lead -> quotes:m1 — m1-r5 is yours\n")
+	runOnce(t, home, f, t0)
+	w := t3Wakes(f, "mcp:m1")
+	if len(w) != 1 || !strings.Contains(w[0], "its job may be gone") || !strings.Contains(w[0], "its waiter has not moved it") {
+		t.Fatalf("want one 'job may be gone' wake naming the line its waiter slept through, got %q (all: %q)", w, f.sent)
+	}
+}
+
+// Review P2-2: a claude started by t3 serve whose environment cannot be read (the ssh user is not the T3 user) is a
+// failed look, never "no live claude of it".
+func TestABoxEnvironmentThatCannotBeReadIsLoud(t *testing.T) {
+	home := remoteHome(t, "quotes:m1 legion mcp:m1\n")
+	f := boxFake(m1Reply, 50*time.Minute, boxJob...)
+	for i, p := range f.boxProcs["legion"] {
+		if p.Thread != "" {
+			f.boxProcs["legion"][i].Thread, f.boxProcs["legion"][i].EnvUnread = "", true
+		}
+	}
+	runOnce(t, home, f, t0)
+	runOnce(t, home, f, t0.Add(5*time.Minute))
+	all := strings.Join(failedLooks(f), "\n")
+	if !strings.Contains(all, "could not read legion thread mcp:m1: the environment of pid 548524") {
+		t.Fatalf("want a loud failed look naming the unreadable claude, got %q (all: %q)", all, f.sent)
+	}
+	if w := t3Wakes(f, "may be gone"); len(w) != 0 {
+		t.Errorf("an unreadable environment was said as a job that may be gone: %q", w)
 	}
 }

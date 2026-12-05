@@ -115,7 +115,7 @@ func remoteProcs(host string) ([]wakewatch.Proc, error) {
 	return parseBoxProcs(string(b), time.Now())
 }
 
-// parseBoxProcs reads what wakewatch.BoxProcs prints. Output with no mark (the loop never ran) or a thread line that
+// parseBoxProcs reads what wakewatch.BoxProcs prints ("<pid> -": an environment it could not read). Output with no mark (the loop never ran) or a thread line that
 // does not read is an error: a box whose threads cannot be told apart holds none of them.
 func parseBoxProcs(out string, now time.Time) ([]wakewatch.Proc, error) {
 	ps, threads, ok := strings.Cut(out, "\n"+wakewatch.BoxProcsMark+"\n")
@@ -128,7 +128,7 @@ func parseBoxProcs(out string, now time.Time) ([]wakewatch.Proc, error) {
 	if err != nil {
 		return nil, err
 	}
-	of := map[int]string{}
+	of, unread := map[int]string{}, map[int]bool{}
 	for _, line := range strings.Split(threads, "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -138,10 +138,14 @@ func parseBoxProcs(out string, now time.Time) ([]wakewatch.Proc, error) {
 		if len(f) != 2 || err != nil {
 			return nil, fmt.Errorf("thread line %q: want <pid> <thread id>", line)
 		}
-		of[pid] = f[1]
+		if f[1] == "-" { // its environment could not be read
+			unread[pid] = true
+		} else {
+			of[pid] = f[1]
+		}
 	}
 	for i := range procs {
-		procs[i].Thread = of[procs[i].PID]
+		procs[i].Thread, procs[i].EnvUnread = of[procs[i].PID], unread[procs[i].PID]
 	}
 	return procs, nil
 }

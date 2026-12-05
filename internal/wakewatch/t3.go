@@ -537,13 +537,14 @@ func T3RemoteDry(d Deps) (lines []string, failed bool) {
 	watch, wa := watched(d.Home)
 	park, pa := readParked(d.Home)
 	read, seen := d.RemoteThread, map[string]bool{}
+	readBox := boxReader(d) // one ps per box for the dry lines and the check below
+	d.RemoteProcs = readBox
 	whoOf := map[string]string{}                         // "host id" -> project:role
 	if rs, _, err := remoteThreads(d.Home); err == nil { // a failure is said below
 		for _, r := range rs {
 			whoOf[r.host+" "+r.id] = r.project + ":" + r.role
 		}
 	}
-	readBox := boxReader(d)
 	if read != nil {
 		d.RemoteThread = func(host, id string) (T3Thread, error) {
 			seen[host+" "+id] = true
@@ -830,28 +831,31 @@ func boxReader(d Deps) func(host string) ([]Proc, error) {
 const BoxProcsMark = "#T3CODE_THREAD_ID"
 
 // BoxProcs is the shell line that lists every process on a box (Linux procps: pid, ppid, etime, CPU time, command), then
-// BoxProcsMark, then "<pid> <thread>" for each process of this user whose environment names a T3 Code thread
-// (T3CODE_THREAD_ID: T3 starts each thread's claude with it). A process of another user, or one that ends while it reads,
-// names none.
-const BoxProcs = `ps -eww -o pid=,ppid=,etime=,time=,args= || exit; echo '` + BoxProcsMark + `'; ` +
-	`for f in /proc/[0-9]*/environ; do t=$(tr '\0' '\n' < "$f" 2>/dev/null | sed -n 's/^T3CODE_THREAD_ID=//p' | head -n 1); ` +
-	`[ -n "$t" ] || continue; p=${f#/proc/}; echo "${p%/environ} $t"; done`
+// BoxProcsMark, then a line per process for its environment: "<pid> <thread>" when it names a T3 Code thread
+// (T3CODE_THREAD_ID: T3 starts each thread's claude with it), "<pid> -" when it cannot be read (another user's, or one
+// that ended meanwhile), none when it names no thread. One tr per process: a box runs hundreds.
+const BoxProcs = `ps -eww -o pid=,ppid=,etime=,time=,args= || exit; echo '` + BoxProcsMark + `'; nl=$(printf '\nx'); nl=${nl%x}; ` +
+	`for f in /proc/[0-9]*/environ; do [ -e "$f" ] || continue; p=${f#/proc/}; p=${p%/environ}; e=$(tr '\0' '\n' 2>/dev/null < "$f") || { echo "$p -"; continue; }; ` +
+	`case "$nl$e" in *"${nl}T3CODE_THREAD_ID="*) t=${nl}$e; t=${t#*"${nl}T3CODE_THREAD_ID="}; t=${t%%"$nl"*}; [ -z "$t" ] || echo "$p $t";; esac; done; exit 0`
 
-// boxHold is waitingOn for thread id of who on host, a box: its claudes are the processes whose environment names the
-// thread and whose parent's does not (threadClaudes), in the box's own process list (read). A Bash task under such a
-// claude is its job at work, waiter or not, as a job T3 lists is (th.Background): 12-05, quotes:m1 drew "its job may be
-// gone" 3 times while its run went on there. A list that cannot be read is err, never a hold or a why.
+// boxHold is waitingOn for thread id of who on host, a box: its claudes are the children of a `t3 serve` whose environment
+// names the thread (threadClaudes), in the box's own process list (read). With no bus waiter, a Bash task under such a
+// claude is its job at work, as a job T3 lists is (th.Background): 12-05, quotes:m1 drew "its job may be gone" 3 times
+// while its run went on there. A list or an environment that cannot be read is err, never a hold or a why.
 func boxHold(d Deps, read func(string) ([]Proc, error), host, id, who, lastReply string, since time.Time) (h waitHold, why string, err error) {
 	ps, err := read(host)
 	if err != nil {
 		return h, "", fmt.Errorf("could not read %s thread %s: %v", host, id, err)
 	}
-	pids := threadClaudes(ps, id)
+	pids, err := threadClaudes(ps, id)
+	if err != nil {
+		return h, "", fmt.Errorf("could not read %s thread %s: %v", host, id, err)
+	}
 	if len(pids) == 0 {
 		return h, "no live claude of it was found on " + host + ", so no bus waiter under it", nil
 	}
-	if h, why, _ = waitingUnder(d, ps, pids, who, lastReply, since); why == "" {
-		return h, "", nil
+	if h, why, _ = waitingUnder(d, ps, pids, who, lastReply, since); why == "" || h.waiter != "" {
+		return h, why, nil // with its waiter live, waitingUnder weighed its own job already (review P2-1)
 	}
 	if pid, what, ok := ownJobOf(ps, pids); ok {
 		return waitHold{item: fmt.Sprintf("its own background job (pid %d)", pid), by: "a Bash task under its claude on " + host + ": " + what}, "", nil

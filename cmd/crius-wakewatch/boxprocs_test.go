@@ -95,3 +95,11 @@ func TestBoxProcsShellListsProcessesAndTheirThread(t *testing.T) {
 		t.Errorf("child thread %q (want %q), own %q", child.Thread, want, self.Thread)
 	}
 }
+
+// "<pid> -" is an environment BoxProcs could not read: the process is marked, never read as one with no thread.
+func TestParseBoxProcsMarksAnUnreadableEnvironment(t *testing.T) {
+	ps, err := parseBoxProcs("  7 1 01:00 00:00:00 claude\n  8 1 01:00 00:00:00 sh\n"+wakewatch.BoxProcsMark+"\n7 -\n", time.Now())
+	if err != nil || len(ps) != 2 || !ps[0].EnvUnread || ps[0].Thread != "" || ps[1].EnvUnread {
+		t.Fatalf("%v %+v", err, ps)
+	}
+}
