@@ -1,13 +1,16 @@
 // crius-tidy: the daily disk cleanup (see internal/tidy). launchd runs it at 04:30. Each run writes one line to
 // logs/tidy.log with how many copies it removed and kept, what they held and the free space the disk gained; a failure
 // also goes to Crius's bus as an ALERT line. It removes Chrome's code_sign_clone copies and the Claude Code session
-// scratchpads idle for three days. crius-tidy -dry-run lists the scratchpads it would remove and removes nothing.
+// scratchpads idle for three days, and runs the disk rules (diskRules: idle Rust build folders, Codex marketplace
+// backups, stale context-mode indexes, old rollback binaries) and the Docker image rule (dockerImages). crius-tidy
+// -dry-run lists what it would remove and removes nothing.
 //
 // crius-tidy -history (launchd, hourly) appends one line to state/crius/disk-history.tsv: the time, free GB and the
 // five biggest watched folders with their growth since the last line, so "where did the space go" has an answer.
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -57,7 +61,7 @@ func main() {
 	lsof2 := exec.Command("lsof", "-Fn", "-u", strconv.Itoa(os.Getuid()))
 	if dry {
 		rc := runScratch(home, scratch, time.Now(), lsof.Output, true, os.Stdout)
-		if drc := runDisk(home, diskRules(home, user, scratch), time.Now(), lsof2.Output, nil, true, os.Stdout); drc != 0 {
+		if drc := runDisk(home, diskRules(home, user, scratch), time.Now(), lsof2.Output, dockerCLI, true, os.Stdout); drc != 0 {
 			rc = drc
 		}
 		os.Exit(rc)
@@ -101,7 +105,7 @@ func diskRules(home, user, scratch string) []diskRule {
 
 // runDisk runs each rule and writes one line per rule; a failed rule goes to the bus as an ALERT. lsof is read as in
 // runScratch: no open-file list means no rule removes anything. docker, when not nil, removes the images no container
-// uses that were pulled or tagged more than 30 days ago; nil (a dry run) only lists them.
+// uses that were pulled or tagged more than 30 days ago from a registry that still has them; a dry run only lists them.
 func runDisk(home string, rules []diskRule, now time.Time, lsof func() ([]byte, error), docker func(args ...string) ([]byte, error), dry bool, out io.Writer) int {
 	stamp := now.Format(time.RFC3339)
 	b, err := lsof()
@@ -127,6 +131,9 @@ func runDisk(home string, rules []diskRule, now time.Time, lsof func() ([]byte, 
 			rc = alert(home, now, out, fmt.Errorf("%s: %w", rule.name, err))
 		}
 	}
+	if docker == nil { // tests of the file rules alone
+		return rc
+	}
 	if drc := dockerImages(docker, now, dry, out); drc != nil {
 		rc = alert(home, now, out, drc)
 	}
@@ -138,16 +145,24 @@ func runDisk(home string, rules []diskRule, now time.Time, lsof func() ([]byte, 
 const dockerBin = "/usr/local/bin/docker"
 
 // dockerCLI runs the docker command line.
-func dockerCLI(args ...string) ([]byte, error) { return exec.Command(dockerBin, args...).Output() }
+func dockerCLI(args ...string) ([]byte, error) { return runLimited(2*time.Minute, dockerBin, args...) }
+
+// runLimited runs a command and stops it after d: a wedged Docker Desktop would otherwise hang the nightly job, and
+// launchd starts no new run while one hangs (review P2). A stop is an error naming the time limit.
+func runLimited(d time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	b, err := exec.CommandContext(ctx, name, args...).Output()
+	if ctx.Err() == context.DeadlineExceeded {
+		return b, fmt.Errorf("%s %s timed out after %v", name, strings.Join(args, " "), d)
+	}
+	return b, err
+}
 
 // dockerImages removes, by tag and without force, the images no container uses that were last pulled or tagged more
 // than 30 days ago; volumes are never touched. Docker not running is said in the log and is not a failure.
 func dockerImages(docker func(args ...string) ([]byte, error), now time.Time, dry bool, out io.Writer) error {
 	stamp := now.Format(time.RFC3339)
-	if docker == nil {
-		fmt.Fprintf(out, "%s docker images: dry run, not checked\n", stamp)
-		return nil
-	}
 	if _, err := docker("info", "--format", "{{.ServerVersion}}"); err != nil {
 		var ee *exec.ExitError
 		if !errors.As(err, &ee) {
@@ -161,22 +176,29 @@ func dockerImages(docker func(args ...string) ([]byte, error), now time.Time, dr
 		return fmt.Errorf("docker ps: %w", err)
 	}
 	var used []string
-	if s := strings.Fields(string(ids)); len(s) > 0 {
-		b, err := docker(append([]string{"inspect", "--format", "{{.Image}}"}, s...)...)
-		if err != nil {
-			return fmt.Errorf("docker inspect containers: %w", err)
+	for _, c := range strings.Fields(string(ids)) {
+		b, err := docker("inspect", "--format", "{{.Image}}", c)
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			continue // the container ended between ps and inspect (agents start and stop test containers all day)
 		}
-		used = strings.Fields(string(b))
+		if err != nil {
+			return fmt.Errorf("docker inspect container %s: %w", c, err)
+		}
+		used = append(used, strings.Fields(string(b))...)
 	}
 	imgs, err := docker("image", "ls", "-q", "--no-trunc")
 	if err != nil {
 		return fmt.Errorf("docker image ls: %w", err)
 	}
-	if len(strings.Fields(string(imgs))) == 0 {
+	imageIDs := strings.Fields(string(imgs))
+	slices.Sort(imageIDs)
+	imageIDs = slices.Compact(imageIDs) // the containerd store lists an image once per platform
+	if len(imageIDs) == 0 {
 		return nil
 	}
 	b, err := docker(append([]string{"image", "inspect", "--format", "{{.Id}} {{.Metadata.LastTagTime}} {{json .RepoTags}}"},
-		strings.Fields(string(imgs))...)...)
+		imageIDs...)...)
 	if err != nil {
 		return fmt.Errorf("docker image inspect: %w", err)
 	}
@@ -184,13 +206,40 @@ func dockerImages(docker func(args ...string) ([]byte, error), now time.Time, dr
 	if err != nil {
 		return err
 	}
-	var failed []string
+	// The name says which registry a tag belongs to, not that the image is there: a build tagged ghcr.io/... whose push
+	// failed, or a tag rebuilt here after CI pushed another, exists only on this Mac. Ask the registry for the tag's
+	// digest; remove only when it is this image's id. No answer (not there, no access) or another digest keeps it.
+	var gone, kept, failed []string
 	for _, t := range tags {
-		if _, err := docker("rmi", t); err != nil {
-			failed = append(failed, t)
+		b, err := docker("buildx", "imagetools", "inspect", "--format", "{{json .Manifest.Digest}}", t.Tag)
+		if err != nil {
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) {
+				return fmt.Errorf("docker buildx imagetools inspect %s: %w", t.Tag, err)
+			}
+			kept = append(kept, t.Tag)
+			continue
 		}
+		if strings.Trim(strings.TrimSpace(string(b)), `"`) != t.ID {
+			kept = append(kept, t.Tag)
+			continue
+		}
+		if dry {
+			gone = append(gone, t.Tag)
+			continue
+		}
+		if _, err := docker("rmi", t.Tag); err != nil {
+			failed = append(failed, t.Tag)
+			continue
+		}
+		gone = append(gone, t.Tag)
 	}
-	fmt.Fprintf(out, "%s docker images unused 30 days: removed %d of %d: %s\n", stamp, len(tags)-len(failed), len(tags), strings.Join(tags, " "))
+	verb := "removed"
+	if dry {
+		verb = "dry run, would remove"
+	}
+	fmt.Fprintf(out, "%s docker registry images no container uses, pulled over 30 days ago: %s %d: %s; kept %d the registry does not give back as the same image: %s\n",
+		stamp, verb, len(gone), strings.Join(gone, " "), len(kept), strings.Join(kept, " "))
 	if len(failed) > 0 {
 		return fmt.Errorf("docker rmi failed for %s", strings.Join(failed, " "))
 	}
