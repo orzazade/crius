@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"database/sql"
 	"errors"
 	"io/fs"
 	"os"
@@ -233,7 +234,8 @@ func T3Lines(home string, now time.Time) ([]Line, error) {
 	if _, err := os.Stat(filepath.Join(home, "state", "record.db")); errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
-	db, err := store.Open(home)
+	// Read-only: a reader never writes the schema or migrates the store outside ingest's lock (review of 0914d78).
+	db, err := sql.Open("sqlite", store.URI(filepath.Join(home, "state", "record.db"), "mode=ro&_pragma=busy_timeout(30000)"))
 	if err != nil {
 		return nil, err
 	}

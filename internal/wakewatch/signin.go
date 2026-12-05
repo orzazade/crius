@@ -237,7 +237,7 @@ func Signins(r SigninReads, home string, now time.Time) SigninWatch {
 	// T3 threads have no statusline: their samples are only in the store (quota.T3Lines; 12-06 00:06 max1 read "last
 	// measured 27h ago" while a T3 sample 3 min old had it at 78%). A store that cannot be read is a source unread.
 	if t3, err := quota.T3Lines(home, now); err != nil {
-		w.Unread["mac T3 samples"] = err.Error()
+		w.Unread[t3Source] = err.Error()
 	} else {
 		lines = append(lines, t3...)
 	}
@@ -511,9 +511,15 @@ func weekAlert(g []SigninRow, loc *time.Location) string {
 	}
 }
 
+// t3Source names the store's T3 samples (quota.T3Lines) where a spool read would name a machine.
+const t3Source = "mac T3 samples"
+
 // spoolShell is the command that shows a machine's newest spool lines by hand.
 func spoolShell(host string) string {
 	const tail = "tail -n 3 ~/.crius/spool/quota.jsonl"
+	if host == t3Source {
+		return "sqlite3 \"file:$HOME/.crius/state/record.db?mode=ro\" \"select max(ts) from quota where sample_kind = 't3'\""
+	}
 	r, ok := Remotes[host]
 	if !ok {
 		return tail
