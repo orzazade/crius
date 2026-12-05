@@ -12,13 +12,21 @@ import (
 	"github.com/orzazade/crius/internal/testutil"
 )
 
-// tmuxServer starts a tmux server of the test's own (TestMain points TMUX_TMPDIR at an empty folder, so no test reaches
-// the real one) with session "crius", window name running command, and stops the server when the test ends.
+// tmuxServer starts a tmux server of the test's own with session "crius", window name running command, and stops the
+// server when the test ends. Each test gets its own socket folder (short, under /tmp: a socket path is cut at about
+// 100 bytes): kill-server returns before the old server is gone, and under load the next test's new-session reached
+// that dying server and failed with "server exited unexpectedly" (12-06, 4 of 8 parallel runs on main).
 func tmuxServer(t *testing.T, name string, command ...string) {
 	t.Helper()
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("no tmux on this machine")
 	}
+	sock, err := os.MkdirTemp("/tmp", "bpt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sock) })
+	t.Setenv("TMUX_TMPDIR", sock)
 	args := append([]string{"new-session", "-d", "-x", "250", "-y", "40", "-s", "crius", "-n", name}, command...)
 	if out, err := exec.Command("tmux", args...).CombinedOutput(); err != nil {
 		t.Fatalf("tmux new-session: %v: %s", err, out)
