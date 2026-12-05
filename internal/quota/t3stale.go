@@ -261,3 +261,39 @@ func T3Lines(home string, now time.Time) ([]Line, error) {
 	}
 	return out, rows.Err()
 }
+
+// NewestRequests gives each login's newest request since since, from the store in home (read-only): a request counts for
+// a login its session's T3 record (t3_session) or any of its statusline or T3 lines (account_seen) names, so a session
+// that moved logins counts for each. The week watch reads it to tell a login nothing ran on since its reset (12-06 00:14:
+// max3 read "no sample since" with no request on it). None when home has no store yet.
+func NewestRequests(home string, since time.Time) (map[string]time.Time, error) {
+	if _, err := os.Stat(filepath.Join(home, "state", "record.db")); errors.Is(err, fs.ErrNotExist) {
+		return map[string]time.Time{}, nil
+	}
+	db, err := sql.Open("sqlite", store.URI(filepath.Join(home, "state", "record.db"), "mode=ro&_pragma=busy_timeout(30000)"))
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.Query("select l, max(ts) from (select s.login l, coalesce(r.ts_last, r.ts_first) ts from request r"+
+		" join t3_session s on s.session = r.session union all select a.login, coalesce(r.ts_last, r.ts_first) from request r"+
+		" join (select distinct session, login from account_seen where login is not null and login != '') a on a.session = r.session)"+
+		" where ts >= ? group by l", since.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var l, ts string
+		if err := rows.Scan(&l, &ts); err != nil {
+			return nil, err
+		}
+		t, err := time.Parse(time.RFC3339Nano, ts)
+		if err != nil {
+			return nil, err
+		}
+		out[l] = t
+	}
+	return out, rows.Err()
+}

@@ -76,3 +76,73 @@ func TestAnUnreadableStoreIsAnUnreadSource(t *testing.T) {
 		t.Errorf("hand check %q, want one that reads the store", s)
 	}
 }
+
+// 12-06 00:14: "week UNKNOWN max3 (login c07a2a080f26): its week reset 12-05 14:00; no sample since", and nothing had run
+// on max3 since the reset. A week with no sample after its reset is either measured by a T3 sample in the store, or,
+// when no request ran on the login since the reset, near 0%: said so, with no ask to look. When a request ran and no
+// sample came, it stays not known.
+func TestAWeekAfterItsResetIsMeasuredByT3OrSaidIdle(t *testing.T) {
+	oldReset := time.Unix(1795323600, 0) // the third login's week in the fixture spools
+	now := oldReset.Add(2 * time.Hour)
+	at := func(d time.Duration) string { return oldReset.Add(d).UTC().Format(time.RFC3339) }
+	for _, c := range []struct {
+		name  string
+		rows  []string
+		week  string
+		why   string // in WeekWhy and the alert
+		alert string // "" for no alert
+	}{
+		{"a T3 sample since the reset", []string{
+			"insert into quota (source_key, ts, account, session, epoch, seven_day_pct, sample_kind, login) values ('t3quota:f2', '" +
+				at(time.Hour) + "', 'max', 's-fake', " + strconv.FormatInt(oldReset.Add(7*24*time.Hour).Unix(), 10) + ", 12, 't3', '0f3b07b4c7f2')",
+			"insert into quota_response (source_key, responded) values ('t3quota:f2', 1)",
+		}, WeekOK, "measured", ""},
+		{"nothing ran since the reset", []string{
+			"insert into t3_session (session, login) values ('s-fake', '0f3b07b4c7f2')",
+			"insert into request (request_id, session, ts_first, ts_last) values ('r-1', 's-fake', '" + at(-time.Hour) + "', '" + at(-time.Hour) + "')",
+		}, WeekUnknown, "nothing ran on it since", "near 0%"},
+		{"a request since the reset, no sample", []string{
+			"insert into t3_session (session, login) values ('s-fake', '0f3b07b4c7f2')",
+			"insert into request (request_id, session, ts_first, ts_last) values ('r-1', 's-fake', '" + at(time.Hour) + "', '" + at(time.Hour) + "')",
+		}, WeekUnknown, "no sample since", "look at a tab's statusline"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			withThirdLogin(t)
+			home := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(home, "state"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			db, err := store.Open(home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range c.rows {
+				if _, err := db.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db.Close()
+			w := Signins(SigninReads{Status: reads(t, nil), Login: logins(nil), Spool: spools(t, nil)}, home, now)
+			r := rowOf(t, w, "third")
+			if r.Week != c.week || !strings.Contains(r.WeekWhy, c.why) {
+				t.Fatalf("week %s (%s), want %s with %q", r.Week, r.WeekWhy, c.week, c.why)
+			}
+			if c.alert != "" {
+				if a := weekAlert([]SigninRow{r}, time.UTC); !strings.Contains(a, c.alert) ||
+					c.alert == "near 0%" && strings.Contains(a, "look at") {
+					t.Errorf("alert %q, want %q", a, c.alert)
+				}
+			}
+		})
+	}
+}
+
+// With a spool not read, a line of the login may be there: no "nothing ran" claim.
+func TestNoIdleClaimWhileASpoolIsUnread(t *testing.T) {
+	withThirdLogin(t)
+	now := time.Unix(1795323600, 0).Add(2 * time.Hour)
+	w := Signins(SigninReads{Status: reads(t, nil), Login: logins(nil), Spool: spools(t, map[string]string{"thinkpad": "err:ssh: timed out"})}, t.TempDir(), now)
+	if r := rowOf(t, w, "third"); r.Idle || strings.Contains(r.WeekWhy, "nothing ran") {
+		t.Fatalf("Idle %v (%s), want no idle claim with the ThinkPad spool unread", r.Idle, r.WeekWhy)
+	}
+}

@@ -160,6 +160,10 @@ type SigninRow struct {
 	WeekReset        time.Time
 	WeekWhy          string
 	loginFailed      bool // the dir's login could not be read
+	// ended: its week reset then with no sample since (zero otherwise); Idle: and no request ran on its login since, so it
+	// is near 0% (12-06 00:14, max3): the alert says so and asks for no look.
+	ended time.Time
+	Idle  bool
 	// OffList: the dir's login is in no row of accounts.toml (a Mac dir also counts when a row names the dir itself), so it
 	// is not an account Crius runs on (11-26: max3's row came out, unpaid, and its week UNKNOWN woke Crius each night).
 	// Its sign-in and week raise no alert; the table says so. Only set when accounts.toml was read, has rows and each
@@ -246,6 +250,7 @@ func Signins(r SigninReads, home string, now time.Time) SigninWatch {
 	for i := range w.Rows {
 		w.Rows[i].week(lgs[i], lgErr[i], weeks, as, asErr, w.Unread, now)
 	}
+	idle(w, home)
 	return w
 }
 
@@ -294,6 +299,7 @@ func (r *SigninRow) week(login string, err error, weeks map[string]quota.Week, a
 		r.WeekWhy = "no statusline sample of this login in any spool read" + blind
 	case wk.Reset.IsZero():
 		r.WeekWhy = "its week reset " + wk.Ended.Format(time.RFC3339) + "; no sample since" + blind
+		r.ended = wk.Ended
 	case wk.SevenPct >= 100:
 		r.Week, r.WeekPct, r.WeekReset = WeekLimit, wk.SevenPct, wk.Reset
 		r.WeekWhy = "week used up; blocked until the reset"
@@ -507,6 +513,9 @@ func weekAlert(g []SigninRow, loc *time.Location) string {
 		return fmt.Sprintf("%s: %v%% of its week used, resets %s; at 100%% every session on it waits for the reset%s. New launches pick an account under %d%% (crius-spawn)",
 			head, r.WeekPct, reset, on, quota.Limit)
 	default:
+		if r.Idle {
+			return fmt.Sprintf("%s: %s%s. Nothing to check: its first request measures it", head, r.WeekWhy, on)
+		}
 		return fmt.Sprintf("%s: %s%s. Its weekly state is not known: look at a tab's statusline on it", head, r.WeekWhy, on)
 	}
 }
@@ -595,4 +604,33 @@ func SigninTable(w SigninWatch, loc *time.Location) string {
 		}
 	}
 	return b.String()
+}
+
+// idle marks each row whose week reset with no sample since and whose login ran no request since then (quota.NewestRequests,
+// read only when such a row exists: it reads every request of the week). A store it cannot read leaves the rows not known
+// and is a source unread.
+func idle(w SigninWatch, home string) {
+	var since time.Time
+	for _, r := range w.Rows {
+		if !r.ended.IsZero() && (since.IsZero() || r.ended.Before(since)) {
+			since = r.ended
+		}
+	}
+	if since.IsZero() || len(w.Unread) > 0 { // a spool not read may hold a line of it: nothing to claim
+		return
+	}
+	newest, err := quota.NewestRequests(home, since)
+	if err != nil {
+		w.Unread[t3Source] = err.Error()
+		return
+	}
+	for i := range w.Rows {
+		r := &w.Rows[i]
+		if r.ended.IsZero() || newest[r.Login].After(r.ended) {
+			continue
+		}
+		r.Idle = true
+		r.WeekWhy = "its week reset " + r.ended.Format(time.RFC3339) + "; nothing ran on it since (no request in the Mac store," +
+			" no measured line in any spool read), so it is near 0%"
+	}
 }
