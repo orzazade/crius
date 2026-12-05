@@ -283,7 +283,8 @@ func Run(d Deps) error {
 	alerts = append(alerts, deadRoles(d, &st, ss, sesErr, watch, park)...)
 	sp, prompted := stuckPrompts(d)
 	alerts = append(alerts, sp...)
-	alerts = append(alerts, t3Idle(d, &st, ss, sesErr, watch, park, prompted)...)
+	var sa screenAsks // what lead tabs and T3 threads ask the owner, put in the queue once below
+	alerts = append(alerts, t3Idle(d, &st, ss, sesErr, watch, park, prompted, &sa)...)
 	screens, scrErr := d.Screens()
 	alerts = append(alerts, rearm(d, &st, ss, sesErr, screens, scrErr, watch, park)...)
 	alerts = append(alerts, rigDown(d, &st, ss, sesErr, watch, park)...)
@@ -301,10 +302,10 @@ func Run(d Deps) error {
 		if berr := CmuxBack(d.Home, d.Now); berr != nil {
 			alerts = append(alerts, [2]string{"cmux-back", "wakewatch found cmux back and failed to say so: " + berr.Error()})
 		}
-		var sa screenAsks
 		alerts = append(alerts, waiting(&st, d, watch, park, screens, hv, &sa)...)
-		alerts = append(alerts, queueAsks(d, sa)...)
 	}
+	// a thread's ask reaches the queue when the tabs cannot be read too (12-05: a box thread's ask never did)
+	alerts = append(alerts, queueAsks(d, sa)...)
 	alerts = append(alerts, resources(d, &st)...)
 	alerts = append(alerts, load(d)...)
 	alerts = append(alerts, tools(d)...)
@@ -930,7 +931,12 @@ type screenAsks struct {
 }
 
 func (sa *screenAsks) note(d Deps, lead, key, body string, since time.Time) {
-	if reply := lastReply(body); reply != "" && ownerqueue.Asks(reply) && d.Now.Sub(since) >= screenAfter {
+	sa.noteReply(d, lead, key, lastReply(body), since)
+}
+
+// noteReply notes reply, a tab's or a T3 thread's last reply unchanged since since, when it asks the owner.
+func (sa *screenAsks) noteReply(d Deps, lead, key, reply string, since time.Time) {
+	if reply != "" && ownerqueue.Asks(reply) && d.Now.Sub(since) >= screenAfter {
 		sa.asks = append(sa.asks, ownerqueue.ScreenAsk{Lead: lead, Key: key, Text: reply, Since: since,
 			Project: plainName(d.Home, project(lead))})
 	}
@@ -943,7 +949,7 @@ func queueAsks(d Deps, sa screenAsks) [][2]string {
 	_, err := ownerqueue.SyncScreens(d.Home, d.Now, sa.asks)
 	switch {
 	case err != nil && (len(sa.asks) > 0 || !errors.Is(err, ownerqueue.ErrNotSetUp)):
-		return [][2]string{{"queue-failed", "wakewatch could not put a lead's on-screen ask in the owner queue: " + err.Error()}}
+		return [][2]string{{"queue-failed", "wakewatch could not put a lead tab's or T3 thread's ask in the owner queue: " + err.Error()}}
 	case err == nil && sa.unread != nil:
 		return [][2]string{{"screen-asks-failed", "no lead tab was read for what it asks the owner: projects.toml cannot be read (" + sa.unread.Error() + ")"}}
 	}

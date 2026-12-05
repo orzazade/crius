@@ -284,6 +284,8 @@ func heldBy(q *Queue, a ScreenAsk) string {
 	return ""
 }
 
+var listMarkRe = regexp.MustCompile(`^\s*(?:[-*+]|\d+[.)])\s+`)
+
 // firstAsk is the line of a screen ask that asks: the text after its label ("Needs you: …", not "Needs owner:
 // nothing"), the label itself when nothing follows it, else its last line that ends on "?", else its last line with a
 // word, status emoji taken off (review round 1 of 2bca850: a reply ending on "❓" alone was titled "❓").
@@ -299,7 +301,8 @@ func firstAsk(text string) string {
 	}
 	last := ""
 	for i := len(lines) - 1; i >= 0; i-- {
-		l := strings.TrimSpace(strings.Trim(lines[i], "❓✅⏳ \t"))
+		// a list mark and bold are no part of the ask (12-05: "2. What discount %?" was titled "2")
+		l := strings.Trim(listMarkRe.ReplaceAllString(strings.Trim(lines[i], "❓✅⏳ \t"), ""), "* \t")
 		if strings.HasSuffix(l, "?") {
 			return l
 		}

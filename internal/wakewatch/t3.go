@@ -173,8 +173,8 @@ func newestThread(home, project, role string, r sessionstate.State, states []ses
 // A role wakewatch-projects names as a builder (readBuilders) is judged, once its run has ended, by what runs
 // (builderLook.verdict), whatever its reply or a WAIT line says, once per stretch (builderSpell). Parked, closed and settled
 // ones and one on an open request are treated as above; the marks, the 45 min, the WAIT and the other holds are not for it.
-func t3Idle(d Deps, st *state, ss []Session, sesErr error, watch projects, park parked, prompted map[string]bool) [][2]string {
-	return t3Threads(d, st, ss, sesErr, watch, park, prompted, true)
+func t3Idle(d Deps, st *state, ss []Session, sesErr error, watch projects, park parked, prompted map[string]bool, sa *screenAsks) [][2]string {
+	return t3Threads(d, st, ss, sesErr, watch, park, prompted, true, sa)
 }
 
 // t3Threads is t3Idle. mac false leaves out the Mac's threads and reads only those of RemoteThreadsFile (T3RemoteDry).
@@ -188,7 +188,12 @@ func t3Idle(d Deps, st *state, ss []Session, sesErr error, watch projects, park 
 // by the same rules, with no role file: the line names the thread, and removing the line ends the watch. It is never
 // judged as a builder (its processes run on that machine). A machine whose t3 gives no answer is not read again on this
 // run; the Mac and the other machines still are.
-func t3Threads(d Deps, st *state, ss []Session, sesErr error, watch projects, park parked, prompted map[string]bool, mac bool) [][2]string {
+//
+// A thread whose last reply asks the owner (ownerqueue.Asks), not running and on no open request, goes to sa as a lead
+// tab's ask does: the owner queue gets a row once it is 10 min old (12-05: m1 on the Legion asked the owner two
+// questions only in its reply, and no row was made). A WAIT on the bus keeps its idle alerts quiet, not that ask. A
+// builder asks its lead, not the owner: its reply is never noted.
+func t3Threads(d Deps, st *state, ss []Session, sesErr error, watch projects, park parked, prompted map[string]bool, mac bool, sa *screenAsks) [][2]string {
 	if d.Thread == nil && mac {
 		return nil
 	}
@@ -254,6 +259,17 @@ func t3Threads(d Deps, st *state, ss []Session, sesErr error, watch projects, pa
 			out = append(out, [2]string{"t3-failed:" + who, fmt.Sprintf("the T3 thread idle check failed to look at %s · %s: %s", project, role, why)})
 		}
 		if th.Settled || finishedChild(th) && !builder {
+			return
+		}
+		if !builder && th.Status != "running" && !th.Active && th.Pending == 0 && !billingStop(th.LastReply) {
+			box := host
+			if box == "" {
+				box = "mac"
+			}
+			// keyed as a tab's ask is, "<where>:<what>": the thread's next ask rewrites its row
+			sa.noteReply(d, who, "t3:"+box+":"+id+":"+hash(th.LastReply), strings.TrimSpace(th.LastReply), th.Updated)
+		}
+		if w.silent && !builder { // its WAIT runs: quiet, but its ask is noted above (as a tab's with its WAIT)
 			return
 		}
 		if (th.Status == "running" || th.Active) && th.Pending == 0 {
@@ -438,9 +454,7 @@ func t3Threads(d Deps, st *state, ss []Session, sesErr error, watch projects, pa
 		if err != nil {
 			failed("its bus: " + err.Error())
 			continue
-		} else if w.silent && !builder { // 11-15: ms-flow's WAIT on an event would have kept it quiet 12 h
-			continue
-		}
+		} // a WAIT that runs (11-15: ms-flow's on an event, 12 h) keeps judge quiet, but its ask is still read
 		if stop != "" {
 			failed(stop)
 			continue
@@ -450,7 +464,7 @@ func t3Threads(d Deps, st *state, ss []Session, sesErr error, watch projects, pa
 			if stop = t3Stop(err); errors.Is(err, ErrT3BudgetSpent) {
 				failed(fmt.Sprintf("thread %s: %v", id, err)) // the thread is not at fault: no hint to close its role
 			} else {
-				failed(fmt.Sprintf("thread %s: %v (if the role ended on purpose: crius-spawn -close %s %s)", id, err, project, role))
+				failed(fmt.Sprintf("thread %s: %v; what it asks the owner is not known (if the role ended on purpose: crius-spawn -close %s %s)", id, err, project, role))
 			}
 			continue
 		}
@@ -504,9 +518,7 @@ func t3Remote(d Deps, watch projects, park parked, seen map[string]bool,
 		if err != nil {
 			failed("its bus: " + err.Error())
 			continue
-		} else if w.silent {
-			continue
-		}
+		} // a WAIT that runs keeps judge quiet, but its ask is still read
 		read := func(id string) (T3Thread, error) {
 			if why := hung[x.host]; why != "" {
 				return T3Thread{}, errors.New(why)
@@ -519,7 +531,7 @@ func t3Remote(d Deps, watch projects, park parked, seen map[string]bool,
 		}
 		th, err := read(x.id)
 		if err != nil {
-			failed(fmt.Sprintf("thread %s: %v (if the role ended on purpose: remove its line from %s)", place, err, RemoteThreadsFile(d.Home)))
+			failed(fmt.Sprintf("thread %s: %v; what it asks the owner is not known (if the role ended on purpose: remove its line from %s)", place, err, RemoteThreadsFile(d.Home)))
 			continue
 		}
 		// no role file: the machine stands in for its config folder, so a billing failure there is one ACCOUNT-DOWN line
@@ -530,7 +542,7 @@ func t3Remote(d Deps, watch projects, park parked, seen map[string]bool,
 
 // T3RemoteDry runs the check of the threads on other machines once and sends and keeps nothing: for each line of
 // RemoteThreadsFile, what that machine's t3 said of its thread, why it was not read, or that the role was left out (its
-// team not watched, parked, or on a WAIT), then each line the check raises now (Run says each once per spell, and a
+// team not watched or parked), then each line the check raises now (Run says each once per spell, and a
 // failed look only on its second run in a row; this shows it every time). failed: a line or a read failed, so the check
 // did not look at everything.
 func T3RemoteDry(d Deps) (lines []string, failed bool) {
@@ -568,12 +580,16 @@ func T3RemoteDry(d Deps) (lines []string, failed bool) {
 			return th, nil
 		}
 	}
-	out := t3Threads(d, &state{}, nil, nil, watch, park, nil, false)
+	var sa screenAsks
+	out := t3Threads(d, &state{}, nil, nil, watch, park, nil, false, &sa)
 	out = append(append(out, wa...), pa...)
+	for _, a := range sa.asks { // what Run would hand the queue (held there if the same turn posted it as NEED-OWNER or GOAL)
+		lines = append(lines, fmt.Sprintf("owner queue: %s asks the owner: %s", a.Lead, askLine(a.Text)))
+	}
 	roles, bad, err := remoteThreads(d.Home) // a failure here is in out already
 	for _, r := range roles {
 		if !seen[r.host+" "+r.id] {
-			lines = append(lines, fmt.Sprintf("%s:%s %s on %s: not read (team not watched, parked, on a WAIT, or its machine hung)", r.project, r.role, r.id, r.host))
+			lines = append(lines, fmt.Sprintf("%s:%s %s on %s: not read (team not watched, parked, or its machine hung)", r.project, r.role, r.id, r.host))
 		}
 	}
 	if len(roles) == 0 && len(bad) == 0 && err == nil {

@@ -190,3 +190,25 @@ func TestT3RemoteDrySaysTheBoxAsk(t *testing.T) {
 		t.Errorf("the dry run wrote a row: %+v", rows)
 	}
 }
+
+// A thread's ask that the queue cannot take is said, never dropped quietly.
+func TestABoxAskTheQueueCannotTakeIsLoud(t *testing.T) {
+	home := remoteHome(t, "shop:m1 legion mcp:m1\n") // no owner queue set up
+	testutil.Write(t, filepath.Join(home, "bus", "shop.log"), "")
+	f := boxThread(t0.Add(-15*time.Minute), twoAsks)
+	runOnce(t, home, f, t0)
+	if all := strings.Join(f.sent, "\n"); !strings.Contains(all, "could not put a lead tab's or T3 thread's ask in the owner queue") {
+		t.Fatalf("not said: %q", f.sent)
+	}
+}
+
+// The tabs and the threads are read apart: a tab read that failed does not keep a thread's ask from the queue.
+func TestABoxAskReachesTheQueueWhenTheTabsCannotBeRead(t *testing.T) {
+	home := askHome(t, "shop:m1 legion mcp:m1\n", "")
+	f := boxThread(t0.Add(-15*time.Minute), twoAsks)
+	f.scrErr = errors.New("cmux: socket timed out")
+	runOnce(t, home, f, t0)
+	if rows := threadRows(t, home, t0); len(rows) != 1 {
+		t.Fatalf("want the thread's ask queued with the tabs unread, got %+v", rows)
+	}
+}

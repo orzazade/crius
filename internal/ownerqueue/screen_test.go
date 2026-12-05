@@ -62,6 +62,9 @@ func TestAScreenAskIsTitledWithWhatItAsks(t *testing.T) {
 		{"Pushed.\nBlocked: the token for ADO.\n\n❓", "Blocked: the token for ADO."},
 		{"- **Still needs you:**\n1. A1", "Still needs you"},
 		{"### Still needs you:\n1. A1", "Still needs you"},
+		// 12-05: two numbered questions were titled "2" (cut at its list mark's ". ")
+		{"Two things:\n\n1. Which ticket?\n2. **What discount %?**\n\n❓", "What discount %?"},
+		{"- Shall I push?", "Shall I push?"},
 	} {
 		if got := firstAsk(c.reply); got != c.title {
 			t.Errorf("firstAsk(%q) = %q, want %q", c.reply, got, c.title)

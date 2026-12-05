@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orzazade/crius/internal/ownerqueue"
 	"github.com/orzazade/crius/internal/sessionstate"
 	"github.com/orzazade/crius/internal/testutil"
 )
@@ -92,9 +93,13 @@ func TestAnIdleT3ThreadWakesCriusOncePerIdleSpell(t *testing.T) {
 	}
 }
 
-// A thread under 10 min idle, one that asks the owner (❓) for an hour, and a role closed on purpose stay quiet.
+// A thread under 10 min idle, one that asks the owner (❓) for an hour, and a role closed on purpose stay quiet. The ask
+// goes to the owner queue instead (t3ask_test.go), so the queue is set up here: a queue that cannot take it is loud.
 func TestAT3ThreadThatAsksOrIsYoungOrClosedStaysQuiet(t *testing.T) {
 	home := threadHome(t, "api", "ms", "qa")
+	if err := ownerqueue.Init(home, stamp(t0.Add(-3*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
 	testutil.Write(t, filepath.Join(home, "roles", "quotes.qa.closed"), "s-qa\n")
 	f := &fake{threads: map[string]T3Thread{
 		"th-api": {Status: "completed", Updated: t0.Add(-9 * time.Minute), LastReply: "done ✅"},
