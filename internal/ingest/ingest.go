@@ -47,6 +47,8 @@ type Stats struct {
 	StepUnwatched                                    map[string]int // steps.go: runs not watched (cut, no full name) per "<log>:<script>"
 	T3Samples                                        int            // t3quota.go: new quota samples from T3's logs
 	T3Skipped                                        map[string]int `json:",omitempty"` // t3quota.go: samples no record places, per reason
+	// DeadLinks: transcript links whose target retention deleted (transcripts.go), skipped and named in Warnings.
+	DeadLinks int `json:",omitempty"`
 }
 
 type runner struct {
@@ -486,8 +488,8 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if len(st.PartialBecause) > 0 {
 		status += " because: " + store.JoinReasons(st.PartialBecause) + " |"
 	}
-	fmt.Fprintf(stdout, "%s %s sessions=%d unknown=%v bad=%d synthetic=%d redactions=%d warnings=%d steps=%d unwatched=%v\n", utcNow(),
-		status, st.SessionsTouched, types, st.BadLines, st.Synthetic, st.Redactions, len(st.Warnings), st.StepRuns, unwatched)
+	fmt.Fprintf(stdout, "%s %s sessions=%d unknown=%v bad=%d synthetic=%d redactions=%d warnings=%d deadlinks=%d steps=%d unwatched=%v\n", utcNow(),
+		status, st.SessionsTouched, types, st.BadLines, st.Synthetic, st.Redactions, len(st.Warnings), st.DeadLinks, st.StepRuns, unwatched)
 	for i, w := range st.Warnings {
 		if i == 20 {
 			fmt.Fprintf(stdout, "  ... %d more\n", len(st.Warnings)-20)

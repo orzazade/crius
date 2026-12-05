@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -157,6 +158,14 @@ func (r *runner) ingestTranscripts() {
 				return nil
 			}
 			if strings.HasSuffix(path, ".jsonl") {
+				// A session moved between accounts is a link; retention in the other account can delete its target (12-06).
+				if d.Type()&fs.ModeSymlink != 0 {
+					if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+						r.st.DeadLinks++
+						r.warn(false, "skipped %s: it links to a transcript that no longer exists", path)
+						return nil
+					}
+				}
 				if err := r.transcriptFile(rt, path); err != nil {
 					r.warn(true, "cannot ingest %s: %v", path, err)
 				}
