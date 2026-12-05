@@ -277,9 +277,10 @@ func NewestRequests(home string, since time.Time) (map[string]time.Time, error) 
 	defer db.Close()
 	// A request whose session no record names a login of is filed under "" (review of 92e2681: a daemon on a shared transcript
 	// folder may run on any login). Times compare as text: the bound keeps the store's millisecond form.
-	rows, err := db.Query("select coalesce(s.login, a.login, ''), max(coalesce(r.ts_last, r.ts_first)) from request r"+
-		" left join t3_session s on s.session = r.session left join (select distinct session, login from account_seen"+
-		" where login is not null and login != '') a on a.session = r.session where coalesce(r.ts_last, r.ts_first) >= ? group by 1",
+	// Each request counts for every login a record of its session names (review of 8f6b3af: a thread moved between logins).
+	rows, err := db.Query("select coalesce(n.login, ''), max(coalesce(r.ts_last, r.ts_first)) from request r left join"+
+		" (select session, login from t3_session union select session, login from account_seen where login is not null and"+
+		" login != '') n on n.session = r.session where coalesce(r.ts_last, r.ts_first) >= ? group by 1",
 		since.UTC().Format("2006-01-02T15:04:05.000Z"))
 	if err != nil {
 		return nil, err

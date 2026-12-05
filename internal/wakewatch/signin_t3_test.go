@@ -77,12 +77,11 @@ func TestAnUnreadableStoreIsAnUnreadSource(t *testing.T) {
 	}
 }
 
-// 12-06 00:14: "week UNKNOWN max3 (login c07a2a080f26): its week reset 12-05 14:00; no sample since", and nothing had run
-// on max3 in the Mac store since the reset. A week with no sample after its reset is measured by a T3 sample in the store;
-// it is near 0% (said so, no look asked) only when nothing can have run on it: every dir on the Mac, a fresh store with no
-// request on it and none on no known login since the reset (review of 92e2681: max3 also has Legion and ThinkPad dirs,
-// and a daemon on a shared transcript folder runs on no known login every 30 min). Else it stays not known and says why.
-func TestAWeekAfterItsResetIsMeasuredByT3OrSaidIdle(t *testing.T) {
+// 12-06 00:14: "week UNKNOWN max3 (login c07a2a080f26): its week reset 12-05 14:00; no sample since", and nothing in the
+// Mac store had run on max3 since the reset. A T3 sample after the reset measures the week. Without one the week stays not
+// known (its share is spent on other machines, by runs on no known login and on claude.ai too, none of them read: two
+// reviews found a false "near 0%" claim), and the row says what the store shows: a request on it since, or none.
+func TestAWeekAfterItsResetIsMeasuredByT3OrSaysWhatTheStoreShows(t *testing.T) {
 	oldReset := time.Unix(1795323600, 0) // the third login's week in the fixture spools
 	now := oldReset.Add(2 * time.Hour)
 	at := func(d time.Duration) string { return oldReset.Add(d).UTC().Format("2006-01-02T15:04:05.000Z") } // the store's form
@@ -91,48 +90,32 @@ func TestAWeekAfterItsResetIsMeasuredByT3OrSaidIdle(t *testing.T) {
 	}
 	const onThird = "insert into t3_session (session, login) values ('s-fake', '0f3b07b4c7f2')"
 	for _, c := range []struct {
-		name      string
-		remote    bool          // the login also has a Legion dir
-		heartbeat time.Duration // ingest's heartbeat this long before now
-		rows      []string
-		week      string
-		why       string // in WeekWhy
-		alert     string // in the alert
+		name string
+		rows []string
+		week string
+		why  string // in WeekWhy
 	}{
-		{"a T3 sample since the reset", false, time.Minute, []string{
+		{"a T3 sample since the reset", []string{
 			"insert into quota (source_key, ts, account, session, epoch, seven_day_pct, sample_kind, login) values ('t3quota:f2', '" +
 				at(time.Hour) + "', 'max', 's-fake', " + strconv.FormatInt(oldReset.Add(7*24*time.Hour).Unix(), 10) + ", 12, 't3', '0f3b07b4c7f2')",
 			"insert into quota_response (source_key, responded) values ('t3quota:f2', 1)",
-		}, WeekOK, "measured", ""},
-		{"nothing ran since the reset", false, time.Minute, []string{onThird, req("r-1", "s-fake", -time.Hour)},
-			WeekUnknown, "nothing ran on it since", "near 0%"},
-		{"a request since the reset, no sample", false, time.Minute, []string{onThird, req("r-1", "s-fake", time.Hour)},
-			WeekUnknown, "a request ran on it since", "look at a tab's statusline"},
-		{"a request in the reset's own second", false, time.Minute, []string{onThird, req("r-1", "s-fake", 400*time.Millisecond)},
-			WeekUnknown, "a request ran on it since", "look at a tab's statusline"},
-		{"a dir on another machine", true, time.Minute, []string{onThird, req("r-1", "s-fake", -time.Hour)},
-			WeekUnknown, "other machines' runs are not read", "look at a tab's statusline"},
-		{"a run on no known login since", false, time.Minute, []string{onThird, req("r-1", "s-fake", -time.Hour), req("r-2", "s-daemon", time.Hour)},
-			WeekUnknown, "a run on no known login came", "look at a tab's statusline"},
-		{"ingest not current", false, time.Hour, []string{onThird, req("r-1", "s-fake", -time.Hour)},
-			WeekUnknown, "no sample since", "look at a tab's statusline"},
+		}, WeekOK, "measured"},
+		{"nothing in the store since the reset", []string{onThird, req("r-1", "s-fake", -time.Hour)},
+			WeekUnknown, "no request on it in the Mac store since (other machines, runs on no known login and claude.ai are not read)"},
+		{"a request since the reset", []string{onThird, req("r-1", "s-fake", time.Hour)},
+			WeekUnknown, "a request ran on it since"},
+		{"a request in the reset's own second", []string{onThird, req("r-1", "s-fake", 400*time.Millisecond)},
+			WeekUnknown, "a request ran on it since"},
+		{"a thread moved off the login: its lines still name it", []string{
+			"insert into t3_session (session, login) values ('s-fake', 'aaaaaaaaaaaa')",
+			"insert into account_seen (source_key, session, ts, rl, login) values ('k1', 's-fake', '" + at(time.Hour) + "', 1, '0f3b07b4c7f2')",
+			req("r-1", "s-fake", time.Hour),
+		}, WeekUnknown, "a request ran on it since"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			old := Accounts
-			Accounts = append(append([]Account{}, old...), Account{"third", "", "~/.claude-third"})
-			if c.remote {
-				Accounts = append(Accounts, Account{"legion-third", "legion", "~/.claude-third"})
-			}
-			t.Cleanup(func() { Accounts = old })
+			withThirdLogin(t)
 			home := t.TempDir()
 			if err := os.MkdirAll(filepath.Join(home, "state"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			hb := filepath.Join(home, "heartbeat")
-			if err := os.WriteFile(hb, []byte("made up"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chtimes(hb, now.Add(-c.heartbeat), now.Add(-c.heartbeat)); err != nil {
 				t.Fatal(err)
 			}
 			db, err := store.Open(home)
@@ -147,51 +130,28 @@ func TestAWeekAfterItsResetIsMeasuredByT3OrSaidIdle(t *testing.T) {
 			db.Close()
 			w := Signins(SigninReads{Status: reads(t, nil), Login: logins(nil), Spool: spools(t, nil)}, home, now)
 			r := rowOf(t, w, "third")
-			if r.Week != c.week || !strings.Contains(r.WeekWhy, c.why) || r.Idle != (c.alert == "near 0%") {
-				t.Fatalf("week %s idle %v (%s), want %s with %q", r.Week, r.Idle, r.WeekWhy, c.week, c.why)
+			if r.Week != c.week || !strings.Contains(r.WeekWhy, c.why) {
+				t.Fatalf("week %s (%s), want %s with %q", r.Week, r.WeekWhy, c.week, c.why)
 			}
-			if c.alert != "" {
-				if a := weekAlert([]SigninRow{r}, time.UTC); !strings.Contains(a, c.alert) || r.Idle && strings.Contains(a, "look at") {
-					t.Errorf("alert %q, want %q", a, c.alert)
-				}
+			if a := weekAlert([]SigninRow{r}, time.UTC); strings.Contains(a, "near 0%") || strings.Contains(a, "nothing ran") {
+				t.Errorf("alert %q claims nothing ran", a)
 			}
 		})
 	}
 }
 
-// With a spool not read, a line of the login may be there: no "nothing ran" claim.
-func TestNoIdleClaimWhileASpoolIsUnread(t *testing.T) {
-	old := Accounts
-	Accounts = append(append([]Account{}, old...), Account{"third", "", "~/.claude-third"})
-	t.Cleanup(func() { Accounts = old })
-	now := time.Unix(1795323600, 0).Add(2 * time.Hour)
+// A store whose requests cannot be read is a source unread under its own name.
+func TestUnreadableStoreRequestsAreAnUnreadSource(t *testing.T) {
+	withThirdLogin(t)
 	home := t.TempDir()
-	if err := os.WriteFile(filepath.Join(home, "heartbeat"), []byte("made up"), 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Join(home, "state"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(filepath.Join(home, "heartbeat"), now, now); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "state", "record.db"), []byte("not a database, made up for the test"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	w := Signins(SigninReads{Status: reads(t, nil), Login: logins(nil), Spool: spools(t, map[string]string{"thinkpad": "err:ssh: timed out"})}, home, now)
-	if r := rowOf(t, w, "third"); r.Idle || strings.Contains(r.WeekWhy, "nothing ran") {
-		t.Fatalf("Idle %v (%s), want no idle claim with the ThinkPad spool unread", r.Idle, r.WeekWhy)
-	}
-}
-
-// No store at all (a fresh heartbeat, every spool read): nothing is known of the requests, so nothing ran is not claimed.
-func TestNoIdleClaimWithoutAStore(t *testing.T) {
-	old := Accounts
-	Accounts = append(append([]Account{}, old...), Account{"third", "", "~/.claude-third"})
-	t.Cleanup(func() { Accounts = old })
-	now := time.Unix(1795323600, 0).Add(2 * time.Hour)
-	home := t.TempDir()
-	if err := os.WriteFile(filepath.Join(home, "heartbeat"), []byte("made up"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(filepath.Join(home, "heartbeat"), now, now); err != nil {
-		t.Fatal(err)
-	}
-	if r := rowOf(t, Signins(SigninReads{Status: reads(t, nil), Login: logins(nil), Spool: spools(t, nil)}, home, now), "third"); r.Idle {
-		t.Fatalf("Idle with no store (%s)", r.WeekWhy)
+	w := Signins(SigninReads{Status: reads(t, nil), Login: logins(nil), Spool: spools(t, nil)}, home, time.Unix(1795323600, 0).Add(2*time.Hour))
+	if w.Unread[storeRequests] == "" {
+		t.Fatalf("Unread = %v, want %q named", w.Unread, storeRequests)
 	}
 }
