@@ -263,22 +263,24 @@ func T3Lines(home string, now time.Time) ([]Line, error) {
 }
 
 // NewestRequests gives each login's newest request since since, from the store in home (read-only): a request counts for
-// a login its session's T3 record (t3_session) or any of its statusline or T3 lines (account_seen) names, so a session
-// that moved logins counts for each. The week watch reads it to tell a login nothing ran on since its reset (12-06 00:14:
-// max3 read "no sample since" with no request on it). None when home has no store yet.
+// a login its session's T3 record (t3_session) or its statusline or T3 lines (account_seen) name; one no record names
+// is under "". The week watch reads it to tell a login nothing ran on since its reset (12-06 00:14:
+// max3 read "no sample since" with no request on it). None when home has no store yet (nil: no claim can be made).
 func NewestRequests(home string, since time.Time) (map[string]time.Time, error) {
 	if _, err := os.Stat(filepath.Join(home, "state", "record.db")); errors.Is(err, fs.ErrNotExist) {
-		return map[string]time.Time{}, nil
+		return nil, nil
 	}
 	db, err := sql.Open("sqlite", store.URI(filepath.Join(home, "state", "record.db"), "mode=ro&_pragma=busy_timeout(30000)"))
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.Query("select l, max(ts) from (select s.login l, coalesce(r.ts_last, r.ts_first) ts from request r"+
-		" join t3_session s on s.session = r.session union all select a.login, coalesce(r.ts_last, r.ts_first) from request r"+
-		" join (select distinct session, login from account_seen where login is not null and login != '') a on a.session = r.session)"+
-		" where ts >= ? group by l", since.UTC().Format(time.RFC3339))
+	// A request whose session no record names a login of is filed under "" (review of 92e2681: a daemon on a shared transcript
+	// folder may run on any login). Times compare as text: the bound keeps the store's millisecond form.
+	rows, err := db.Query("select coalesce(s.login, a.login, ''), max(coalesce(r.ts_last, r.ts_first)) from request r"+
+		" left join t3_session s on s.session = r.session left join (select distinct session, login from account_seen"+
+		" where login is not null and login != '') a on a.session = r.session where coalesce(r.ts_last, r.ts_first) >= ? group by 1",
+		since.UTC().Format("2006-01-02T15:04:05.000Z"))
 	if err != nil {
 		return nil, err
 	}

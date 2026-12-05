@@ -250,7 +250,7 @@ func Signins(r SigninReads, home string, now time.Time) SigninWatch {
 	for i := range w.Rows {
 		w.Rows[i].week(lgs[i], lgErr[i], weeks, as, asErr, w.Unread, now)
 	}
-	idle(w, home)
+	idle(w, home, now)
 	return w
 }
 
@@ -454,7 +454,11 @@ func signins(d Deps, st *state) [][2]string {
 			if id == "" {
 				id = "row " + g[0].Name
 			}
-			raise("week:"+id+":"+g[0].Week, weekAlert(g, loc))
+			if g[0].Idle { // its own key: a later "not known" is said the same day
+				raise("week:"+id+":"+g[0].Week+":idle", weekAlert(g, loc))
+			} else {
+				raise("week:"+id+":"+g[0].Week, weekAlert(g, loc))
+			}
 		}
 	}
 	return out
@@ -606,12 +610,22 @@ func SigninTable(w SigninWatch, loc *time.Location) string {
 	return b.String()
 }
 
-// idle marks each row whose week reset with no sample since and whose login ran no request since then (quota.NewestRequests,
-// read only when such a row exists: it reads every request of the week). A store it cannot read leaves the rows not known
-// and is a source unread.
-func idle(w SigninWatch, home string) {
+// ingestFresh: the store is current only while ingest runs (every 600 s); an older heartbeat may hide new requests.
+const ingestFresh = 20 * time.Minute
+
+// idle marks the logins whose week reset with no sample since and that nothing can have run on since (12-06 00:14: max3
+// read "no sample since" with no request on it): near 0%, no look asked. The claim needs every fact that could show work
+// (review of 92e2681, two P1s): every dir of the login on the Mac (the store holds no other machine's requests), every
+// spool read, a store ingest wrote within ingestFresh, no request in it on the login since the reset, and none on no known
+// login (a daemon on a transcript folder several logins share may run on any). Short of that the row stays not known and
+// says what was found. quota.NewestRequests is read only when such a row exists; a store it cannot read is a source unread.
+func idle(w SigninWatch, home string, now time.Time) {
 	var since time.Time
+	remote := map[string]bool{}
 	for _, r := range w.Rows {
+		if r.Host != "" {
+			remote[r.Login] = true
+		}
 		if !r.ended.IsZero() && (since.IsZero() || r.ended.Before(since)) {
 			since = r.ended
 		}
@@ -619,18 +633,32 @@ func idle(w SigninWatch, home string) {
 	if since.IsZero() || len(w.Unread) > 0 { // a spool not read may hold a line of it: nothing to claim
 		return
 	}
+	if fi, err := os.Stat(filepath.Join(home, "heartbeat")); err != nil || now.Sub(fi.ModTime()) > ingestFresh {
+		return
+	}
 	newest, err := quota.NewestRequests(home, since)
 	if err != nil {
 		w.Unread[t3Source] = err.Error()
 		return
 	}
+	if newest == nil { // no store: nothing known, nothing to claim
+		return
+	}
 	for i := range w.Rows {
 		r := &w.Rows[i]
-		if r.ended.IsZero() || newest[r.Login].After(r.ended) {
-			continue
+		switch {
+		case r.ended.IsZero():
+		case !newest[r.Login].Before(r.ended) && !newest[r.Login].IsZero():
+			r.WeekWhy += fmt.Sprintf("; a request ran on it since (%s)", newest[r.Login].Local().Format("01-02 15:04"))
+		case remote[r.Login]:
+			r.WeekWhy += "; no Mac request on it since, but its other machines' runs are not read"
+		case !newest[""].IsZero() && !newest[""].Before(r.ended):
+			r.WeekWhy += fmt.Sprintf("; no Mac request named it since, but a run on no known login came at %s",
+				newest[""].Local().Format("01-02 15:04"))
+		default:
+			r.Idle = true
+			r.WeekWhy = "its week reset " + r.ended.Format(time.RFC3339) + "; nothing ran on it since (no request in the store," +
+				" no measured line in any spool read), so it is near 0%"
 		}
-		r.Idle = true
-		r.WeekWhy = "its week reset " + r.ended.Format(time.RFC3339) + "; nothing ran on it since (no request in the Mac store," +
-			" no measured line in any spool read), so it is near 0%"
 	}
 }
