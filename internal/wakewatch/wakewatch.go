@@ -124,6 +124,9 @@ type Deps struct {
 	Thread func(id string) (T3Thread, error)
 	// RemoteThread reads one T3 Code thread on another machine (a host of Remotes) through that machine's own t3 (t3Idle).
 	RemoteThread func(host, id string) (T3Thread, error)
+	// RemoteProcs lists every process on another machine (a host of Remotes), each with the T3 thread its environment names
+	// (Proc.Thread): what holds a box thread on ⏳ runs there, where the Mac's process list does not reach (t3Idle).
+	RemoteProcs func(host string) ([]Proc, error)
 	// Signin gives `claude auth status` (JSON) of one Max account, read on its own machine (signin.go).
 	Signin func(a Account) ([]byte, error)
 	// Login gives the login of one Max account's config dir (quota.LoginOf; LoginRemote on another machine).
@@ -142,6 +145,9 @@ type Proc struct {
 	Command   string
 	Start     time.Time // when it started, to the second; zero when not known
 	CPU       time.Duration
+	// Thread is the T3 Code thread named by T3CODE_THREAD_ID in its environment: read only on a box (RemoteProcs), where
+	// T3 starts each thread's claude with it and the claude's children inherit it.
+	Thread string
 }
 
 // Workspace is one cmux workspace: Named is false while it shows a default title, and Color is "" when none is set.

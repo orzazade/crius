@@ -57,6 +57,8 @@ type fake struct {
 	threads   map[string]T3Thread // T3 Code thread id -> what t3 thread show says of it
 	threadErr error
 	remoteErr map[string]error                  // machine -> the error every read of a thread there gives
+	boxProcs  map[string][]Proc                 // machine -> its process list (RemoteProcs)
+	boxErr    map[string]error                  // machine -> the error a read of its process list gives
 	read      []string                          // every thread id read
 	signin    func(Account) ([]byte, error)     // claude auth status of each account; nil: each signed in until 2099
 	login     func(Account) (string, error)     // the login of each account; nil: each on login aaaaaaaaaaaa
@@ -118,6 +120,10 @@ func (f *fake) deps(home string, now time.Time) Deps {
 				return T3Thread{}, fmt.Errorf("Thread %s is no longer available.", id)
 			}
 			return th, nil
+		},
+		RemoteProcs: func(host string) ([]Proc, error) {
+			f.read = append(f.read, host+"/ps")
+			return f.boxProcs[host], f.boxErr[host]
 		},
 		SendTab: func(title, text string) error {
 			if f.tabErr != nil {
