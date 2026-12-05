@@ -17,8 +17,8 @@
 // A text over the bus limit (300 runes) is posted cut, with the whole text in a note next to the bus log; a VERIFIED,
 // NEED-OWNER or LEARNED is refused instead (overflow.go has the rules).
 //
-// A DONE from a lead listed in projects.toml leads is refused while the goal report cannot read its GOAL block, with the
-// parser's line, why and fix (goalcheck.go).
+// A DONE from a lead listed in projects.toml leads whose GOAL block the goal report cannot read is posted, and one ALERT
+// to the lead follows it with the parser's line, why and fix (goalcheck.go).
 //
 // A recipient name with a project part is lower case: a line to quotes:P5 went unread for 2 h (quotes:lead 04:58).
 //
@@ -209,11 +209,6 @@ func postLine(args []string, now time.Time, stderr io.Writer) int {
 			return refuse(stderr, "%v", err)
 		}
 	}
-	if typ == "DONE" {
-		if err := goalReadable(store.Home(), from, stamp); err != nil {
-			return refuse(stderr, "%v", err)
-		}
-	}
 	if typ == "CORRECTED" && causeOf(posted) == "" { // the posted text: a cut line must keep its cause (review P2-2)
 		if causeOf(text) != "" {
 			return refuse(stderr, "the cause is in the part of this long CORRECTED that is cut off the bus line; put cause: <name> near the start")
@@ -333,6 +328,10 @@ func postLine(args []string, now time.Time, stderr io.Writer) int {
 		rc = rcNotDelivered
 	}
 	warnStopped(log, to, got, now, stderr) // said only: the line is posted, and the exit code stays as it is (stopped.go)
+	// After delivery: the DONE is posted and delivered first, and the exit code stays as it is.
+	if typ == "DONE" {
+		goalAlert(store.Home(), log, from, stamp, stderr)
+	}
 	if typ == "ORDER" || typ == "ASK" {
 		if dead, err := deadRecipients(to, logProject(log), got); err != nil {
 			fmt.Fprintf(stderr, "bus-post: posted, but could not check who has a live session: %v\n", err)

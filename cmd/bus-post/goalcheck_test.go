@@ -143,11 +143,15 @@ func TestADoneWhoseStatusFileHasNoGoalIsPostedWithAnAlert(t *testing.T) {
 	wantPostedWithAlert(t, log, "teama:lead", rc, errs, "no GOAL block")
 }
 
-func TestABrokenProjectsFileIsPostedWithAnAlert(t *testing.T) {
+// Review P2: who is a lead is not known, so no ALERT wakes a member that cannot fix projects.toml; the poster is told.
+func TestABrokenProjectsFileIsSaidWithNoAlert(t *testing.T) {
 	home, log := setup(t)
 	testutil.Write(t, filepath.Join(home, "projects.toml"), "[projects.teama\n")
-	rc, errs := post(t, at("2026-12-05T23:58"), log, "DONE", "teama:lead", "crius:lead", "x")
-	wantPostedWithAlert(t, log, "teama:lead", rc, errs, "projects.toml")
+	rc, errs := post(t, at("2026-12-05T23:58"), log, "DONE", "teamb:p5", "teamb:lead", "x")
+	wantPostedNoAlert(t, log, rc, errs)
+	if !strings.Contains(errs, "cannot read projects.toml") {
+		t.Errorf("stderr does not say projects.toml cannot be read:\n%s", errs)
+	}
 }
 
 // A lead whose status file is a git object (crius = { build = "git:…#origin/main:docs/notes/RESUME.md" }) is read from
