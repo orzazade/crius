@@ -125,7 +125,7 @@ func SyncGoals(home string, now time.Time, read func() ([]GoalNeed, error)) (hel
 				continue
 			}
 			if r.State == Open && !unread[r.Goal] && asks[r.Goal] != r.Line {
-				r.State, r.Answer, r.AnsweredAt, r.AnsweredBy = Withdrawn, noLongerAsked, now.Format(stamp), r.Goal
+				r.State, r.Answer, r.AnsweredAt, r.AnsweredBy = Withdrawn, noLongerAsked, localStamp(now), r.Goal
 				changed = true
 			}
 			k := [2]string{r.Goal, r.Line}
@@ -146,7 +146,7 @@ func SyncGoals(home string, now time.Time, read func() ([]GoalNeed, error)) (hel
 				continue
 			}
 			r := parse(n.Text)
-			r.ID, r.State, r.Opened, r.From, r.Goal, r.Line = next(q), Open, now.Format(stamp), from(n.Lead), n.Lead, n.Text
+			r.ID, r.State, r.Opened, r.From, r.Goal, r.Line = next(q), Open, localStamp(now), from(n.Lead), n.Lead, n.Text
 			if n.Project != "" {
 				if r.Do == r.Title {
 					r.Do = "" // the title holds it all: the CLI and pane drew Do only when it says more (review of f1c57f3)
@@ -212,7 +212,7 @@ func SyncScreens(home string, now time.Time, asks []ScreenAsk) (held []string, e
 				continue
 			}
 			r := Row{Do: a.Text, Title: title}
-			r.ID, r.State, r.Opened, r.From, r.Screen, r.Line = next(q), Open, now.Format(stamp), from(a.Lead), a.Lead, a.Key
+			r.ID, r.State, r.Opened, r.From, r.Screen, r.Line = next(q), Open, localStamp(now), from(a.Lead), a.Lead, a.Key
 			q.Rows = append(q.Rows, r)
 			changed = true
 		}
@@ -249,7 +249,7 @@ func ScreenHeld(home string, now time.Time) ([]string, error) {
 	}
 	if at := fi.ModTime(); now.Sub(at) > screenSlack {
 		for i := range held {
-			held[i] += " (as of " + at.Format(stamp) + ": wakewatch has not read the tabs since)"
+			held[i] += " (as of " + localStamp(at) + ": wakewatch has not read the tabs since)"
 		}
 	}
 	return held, nil
@@ -268,8 +268,8 @@ const screenSlack = 15 * time.Minute
 // same turn wrote both). Nothing else holds: guessing whether two texts ask the same held unrelated questions, and an
 // older or answered row of the project said nothing of a new ask (reviews of 2bca850 round 1 P1 and round 2 P1, P2-1).
 func heldBy(q *Queue, a ScreenAsk) string {
-	project, since := from(a.Lead), a.Since.Format(stamp)
-	slack := a.Since.Add(-screenSlack).Format(stamp)
+	project, since := from(a.Lead), localStamp(a.Since)
+	slack := localStamp(a.Since.Add(-screenSlack))
 	for _, r := range q.Rows {
 		switch {
 		case r.Screen != "" || r.Opened < slack:
@@ -485,7 +485,7 @@ func Add(home string, now time.Time, r Row) (string, error) {
 		if err != nil {
 			return err
 		}
-		r.ID, r.State, r.Opened, r.Log, r.Line = next(q), Open, now.Format(stamp), "", ""
+		r.ID, r.State, r.Opened, r.Log, r.Line = next(q), Open, localStamp(now), "", ""
 		q.Rows = append(q.Rows, r)
 		id = r.ID
 		return save(home, q)
@@ -512,9 +512,9 @@ func Answer(home string, now time.Time, id, text, by string) error {
 			return fmt.Errorf("%s is already %s (%q at %s)", id, r.State, r.Answer, r.AnsweredAt)
 		}
 		if r := &q.Rows[i]; by == "owner" && asksBack(text) && !slices.Contains(r.Options, strings.TrimSpace(text)) {
-			r.Asked, r.AskedAt, r.Carried = strings.TrimSpace(text), now.Format(stamp), false
+			r.Asked, r.AskedAt, r.Carried = strings.TrimSpace(text), localStamp(now), false
 		} else {
-			answer(&q.Rows[i], text, now.Format(stamp), by)
+			answer(&q.Rows[i], text, localStamp(now), by)
 		}
 		return save(home, q)
 	})
@@ -635,7 +635,7 @@ func syncLocked(home string) (*Queue, error) {
 			}
 			if at != "" && utc == "Z" { // a UTC stamp: the queue keeps local time, like the bus
 				if t, err := time.ParseInLocation(stamp, at, time.UTC); err == nil {
-					at = t.In(time.Local).Format(stamp)
+					at = localStamp(t)
 				}
 			}
 			tag := tagRe.FindStringSubmatch(text)
@@ -894,3 +894,8 @@ func locked(home string, fn func() error) error {
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	return fn()
 }
+
+// localStamp is t as the queue writes and compares its times: local time, to the minute. Every time goes through it,
+// so a time given in UTC (T3's updatedAt) compares right with the stamps of bus lines (12-06 01:01: a thread's ask at
+// 00:28 local read as 20:28 and was held by a NEED-OWNER answered hours before).
+func localStamp(t time.Time) string { return t.In(time.Local).Format(stamp) }
