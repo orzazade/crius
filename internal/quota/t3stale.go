@@ -1,9 +1,15 @@
 package quota
 
 import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/orzazade/crius/internal/store"
 )
 
 // T3 threads have no statusline: their samples are the rate_limit_events T3 logs, and T3 logs one only now and then
@@ -217,4 +223,39 @@ func readSince(by map[string]*t3Sess, t time.Time) bool {
 		}
 	}
 	return false
+}
+
+// T3Lines are the T3 samples of the store in home as spool lines, for a reader of the spools alone (the week watch,
+// wakewatch.Signins): T3 threads have no statusline, so their samples are only in the store (12-06 00:06: max1 read "last
+// measured 27h ago" while a T3 sample 3 min old had it at 78%). Samples of the last eight days; none when home has no
+// store yet (no ingest has run).
+func T3Lines(home string, now time.Time) ([]Line, error) {
+	if _, err := os.Stat(filepath.Join(home, "state", "record.db")); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	db, err := store.Open(home)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.Query("select ts, login, seven_day_pct, epoch, coalesce(responded, 0) from quota"+
+		" left join quota_response using (source_key) where sample_kind = 't3' and login is not null and"+
+		" seven_day_pct is not null and epoch is not null and ts >= ? order by ts", now.Add(-8*24*time.Hour).UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Line
+	for rows.Next() {
+		var l Line
+		var seven float64
+		var reset int64
+		var responded bool
+		if err := rows.Scan(&l.TS, &l.Login, &seven, &reset, &responded); err != nil {
+			return nil, err
+		}
+		l.Kind, l.RL, l.SevenPct, l.SevenReset, l.Responded = "t3", true, &seven, &reset, &responded
+		out = append(out, l)
+	}
+	return out, rows.Err()
 }

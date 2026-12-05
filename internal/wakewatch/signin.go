@@ -234,6 +234,13 @@ func Signins(r SigninReads, home string, now time.Time) SigninWatch {
 		}
 		lines = append(lines, ls...)
 	}
+	// T3 threads have no statusline: their samples are only in the store (quota.T3Lines; 12-06 00:06 max1 read "last
+	// measured 27h ago" while a T3 sample 3 min old had it at 78%). A store that cannot be read is a source unread.
+	if t3, err := quota.T3Lines(home, now); err != nil {
+		w.Unread["mac T3 samples"] = err.Error()
+	} else {
+		lines = append(lines, t3...)
+	}
 	weeks := quota.Weeks(lines, now)
 	as, asErr := quota.LoadAccounts(home)
 	for i := range w.Rows {
