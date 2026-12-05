@@ -43,3 +43,22 @@ func TestALinkToADeletedTranscriptIsCountedNotPartial(t *testing.T) {
 		t.Fatalf("no warning names the dead link %s: %q", link, st.Warnings)
 	}
 }
+
+// Review 12-06: a link whose target folder is gone too (an account folder renamed or moved) is not retention, and
+// must not pass as a clean run.
+func TestALinkIntoAMissingFolderStaysPartial(t *testing.T) {
+	x := newIC(t, cfg{})
+	testutil.Write(t, x.tx, lines(prompt("p1", "2026-12-05T10:00:00Z", "hi", "", "/work/demo")))
+	dir := filepath.Join(x.work, "-work-demo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(x.root, "renamed-account", "-work-demo", "99999999-2222-3333-4444-555555555555.jsonl")
+	if err := os.Symlink(gone, filepath.Join(dir, filepath.Base(gone))); err != nil {
+		t.Fatal(err)
+	}
+	st := x.run()
+	if st.Status != "partial" || st.DeadLinks != 0 {
+		t.Fatalf("a link into a missing folder: want partial and 0 dead links, got %s and %d", st.Status, st.DeadLinks)
+	}
+}

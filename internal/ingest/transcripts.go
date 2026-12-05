@@ -159,8 +159,10 @@ func (r *runner) ingestTranscripts() {
 			}
 			if strings.HasSuffix(path, ".jsonl") {
 				// A session moved between accounts is a link; retention in the other account can delete its target (12-06).
+				// Retention deletes files, not folders: a target whose folder is gone too stays partial (a renamed account
+				// folder must not pass as a clean run).
 				if d.Type()&fs.ModeSymlink != 0 {
-					if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+					if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) && targetFolderExists(path) {
 						r.st.DeadLinks++
 						r.warn(false, "skipped %s: it links to a transcript that no longer exists", path)
 						return nil
@@ -768,4 +770,17 @@ func truncate(s string, n int) string {
 		return string(r[:n])
 	}
 	return s
+}
+
+// targetFolderExists reports whether the folder a link points into is still there (only the file is gone).
+func targetFolderExists(link string) bool {
+	t, err := os.Readlink(link)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(t) {
+		t = filepath.Join(filepath.Dir(link), t)
+	}
+	fi, err := os.Stat(filepath.Dir(t))
+	return err == nil && fi.IsDir()
 }
