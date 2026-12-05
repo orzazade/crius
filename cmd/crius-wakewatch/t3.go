@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/orzazade/crius/internal/store"
@@ -101,4 +103,45 @@ func parseThread(b []byte) (wakewatch.T3Thread, error) {
 		th.Unanswered = th.Unanswered || v.Messages[i].Role == "user"
 	}
 	return th, nil
+}
+
+// remoteProcs lists every process on a box with the T3 thread its environment names (wakewatch.BoxProcs over its ssh
+// wrapper).
+func remoteProcs(host string) ([]wakewatch.Proc, error) {
+	b, err := onHost(host, wakewatch.BoxProcs)
+	if err != nil {
+		return nil, fmt.Errorf("ps on %s: %w", host, err)
+	}
+	return parseBoxProcs(string(b), time.Now())
+}
+
+// parseBoxProcs reads what wakewatch.BoxProcs prints. Output with no mark (the loop never ran) or a thread line that
+// does not read is an error: a box whose threads cannot be told apart holds none of them.
+func parseBoxProcs(out string, now time.Time) ([]wakewatch.Proc, error) {
+	ps, threads, ok := strings.Cut(out, "\n"+wakewatch.BoxProcsMark+"\n")
+	if !ok {
+		if ps, ok = strings.CutSuffix(out, "\n"+wakewatch.BoxProcsMark); !ok {
+			return nil, fmt.Errorf("ps printed no %s line: %.80q", wakewatch.BoxProcsMark, out)
+		}
+	}
+	procs, err := parseProcs(ps, now)
+	if err != nil {
+		return nil, err
+	}
+	of := map[int]string{}
+	for _, line := range strings.Split(threads, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		f := strings.Fields(line)
+		pid, err := strconv.Atoi(f[0])
+		if len(f) != 2 || err != nil {
+			return nil, fmt.Errorf("thread line %q: want <pid> <thread id>", line)
+		}
+		of[pid] = f[1]
+	}
+	for i := range procs {
+		procs[i].Thread = of[procs[i].PID]
+	}
+	return procs, nil
 }

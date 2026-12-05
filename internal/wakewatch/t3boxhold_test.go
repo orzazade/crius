@@ -65,14 +65,23 @@ func TestABoxThreadOnWaitWithItsOwnJobLiveOnTheBoxIsHeld(t *testing.T) {
 	}
 }
 
-// A live bus waiter under the box thread's claude holds it as on the Mac.
+// A live bus waiter under the box thread's claude holds it as on the Mac; one that says it has nothing to do is said
+// once as IDLE on purpose, as on the Mac, never as a job that may be gone.
 func TestABoxThreadOnWaitWithItsBusWaiterLiveOnTheBoxIsHeld(t *testing.T) {
 	home := remoteHome(t, "quotes:m1 legion mcp:m1\n")
-	f := boxFake("Blocked on env004: nothing to do until it is back. ⏳ waiting on the bus (waiter pid 560002)", 50*time.Minute, boxWaiter...)
+	f := boxFake("Posted m1-r4 to the lead. ⏳ waiting on the bus for the lead's next word (waiter pid 560002)", 50*time.Minute, boxWaiter...)
 	runOnce(t, home, f, t0)
 	runOnce(t, home, f, t0.Add(5*time.Minute))
 	if w := t3Wakes(f, "mcp:m1"); len(w) != 0 {
 		t.Fatalf("a box thread with its bus waiter live on the box woke Crius: %q", w)
+	}
+	home = remoteHome(t, "quotes:m1 legion mcp:m1\n")
+	f = boxFake("Blocked on env004: nothing to do until it is back. ⏳ waiting on the bus (waiter pid 560002)", 50*time.Minute, boxWaiter...)
+	runOnce(t, home, f, t0)
+	runOnce(t, home, f, t0.Add(5*time.Minute))
+	if w := t3Wakes(f, "mcp:m1"); len(w) != 1 || !strings.Contains(w[0], "is IDLE, waiting on purpose") ||
+		!strings.Contains(w[0], "team-wait.sh (pid 560002)") || strings.Contains(w[0], "may be gone") {
+		t.Fatalf("want one IDLE on purpose line naming the box waiter, got %q", w)
 	}
 }
 
@@ -138,5 +147,27 @@ func TestABoxThreadOnAQuestionStaysQuietAndIsNotReadForProcesses(t *testing.T) {
 	runOnce(t, home, f, t0)
 	if w := t3Wakes(f, "mcp:m1"); len(w) != 0 || slices.Contains(f.read, "legion/ps") {
 		t.Fatalf("a box thread on ❓ woke Crius or was read for processes: %q, reads %q", w, f.read)
+	}
+}
+
+// crius-wakewatch t3-remote says, for a box thread on ⏳, what the box's processes say whatever its idle time: held and
+// on what, not held and why, or the box read that failed (a failed dry run).
+func TestT3RemoteDrySaysTheBoxHold(t *testing.T) {
+	home := remoteHome(t, "quotes:m1 legion mcp:m1\n")
+	f := boxFake(m1Reply, 3*time.Minute, boxJob...)
+	lines, failed := T3RemoteDry(f.deps(home, t0))
+	all := strings.Join(lines, "\n")
+	if failed || !strings.Contains(all, "mcp:m1 on legion: box hold: held: WAITING ON its own background job (pid 559932) (a Bash task under its claude on legion: bun scripts/heavy.ts api 6)") {
+		t.Fatalf("want the hold line, got failed=%v:\n%s", failed, all)
+	}
+	f = boxFake(m1Reply, 3*time.Minute)
+	lines, failed = T3RemoteDry(f.deps(home, t0))
+	if all = strings.Join(lines, "\n"); failed || !strings.Contains(all, "mcp:m1 on legion: box hold: not held: no bus waiter runs under its claude") {
+		t.Fatalf("want the not-held line, got failed=%v:\n%s", failed, all)
+	}
+	f.boxErr = map[string]error{"legion": errors.New("ssh: Connection refused")}
+	lines, failed = T3RemoteDry(f.deps(home, t0))
+	if all = strings.Join(lines, "\n"); !failed || !strings.Contains(all, "mcp:m1 on legion: box hold: could not read legion thread mcp:m1: ssh: Connection refused") {
+		t.Fatalf("want a failed dry run naming the box read, got failed=%v:\n%s", failed, all)
 	}
 }

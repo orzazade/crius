@@ -159,7 +159,7 @@ func main() {
 	}
 	if len(os.Args) == 2 && os.Args[1] == "t3-remote" {
 		// the T3 thread check of the threads on other machines (wakewatch.RemoteThreadsFile), dry: what it read and would say
-		lines, failed := wakewatch.T3RemoteDry(wakewatch.Deps{Home: store.Home(), Now: time.Now(), RemoteThread: remoteThread})
+		lines, failed := wakewatch.T3RemoteDry(wakewatch.Deps{Home: store.Home(), Now: time.Now(), RemoteThread: remoteThread, RemoteProcs: remoteProcs})
 		fmt.Println(strings.Join(lines, "\n"))
 		if failed {
 			os.Exit(1)
@@ -185,7 +185,7 @@ func main() {
 			return sessionstate.List(filepath.Join(store.Home(), "sessions"))
 		}, Restore: restore, Waiters: waiters, Typed: outbox.Typed, Procs: procs,
 		SendTab: func(title, text string) error { return outbox.Send(store.Home(), title, text) }, Boot: bootTime, Claudes: claudes,
-		Thread: thread, RemoteThread: remoteThread, Signin: signinStatus, Login: loginOf, Spool: spool})
+		Thread: thread, RemoteThread: remoteThread, RemoteProcs: remoteProcs, Signin: signinStatus, Login: loginOf, Spool: spool})
 	// the provider-error sweep runs every 5 min with the rest (night 11-16: it was a Crius model turn on a cron)
 	if _, perr := wakewatch.ProviderErrors(providerDeps(time.Now())); perr != nil {
 		err = errors.Join(err, fmt.Errorf("provider-error sweep: %w", perr))

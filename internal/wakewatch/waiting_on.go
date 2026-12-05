@@ -369,6 +369,30 @@ func waitingOn(d Deps, procs func() ([]Proc, error), ss []Session, sesErr error,
 	if err != nil {
 		return h, "could not read the process list: " + err.Error(), true
 	}
+	return waitingUnder(d, ps, pids, who, lastReply, since)
+}
+
+// threadClaudes gives the pids of thread id's claudes in a box's process list (RemoteProcs): each process whose
+// environment names the thread and whose parent's does not (T3 starts the claude with it, and its children inherit it).
+func threadClaudes(ps []Proc, id string) map[int]bool {
+	in := map[int]bool{}
+	for _, p := range ps {
+		if p.Thread == id {
+			in[p.PID] = true
+		}
+	}
+	pids := map[int]bool{}
+	for _, p := range ps {
+		if p.Thread == id && !in[p.PPID] {
+			pids[p.PID] = true
+		}
+	}
+	return pids
+}
+
+// waitingUnder is waitingOn once the role's live claude pids and the process list they run in (the Mac's, or a box's
+// for a thread there) are known.
+func waitingUnder(d Deps, ps []Proc, pids map[int]bool, who, lastReply string, since time.Time) (h waitHold, why string, unread bool) {
 	var started time.Time
 	if h.waiter, started = waiterOf(ps, pids); h.waiter == "" {
 		return h, "no bus waiter runs under its claude", false

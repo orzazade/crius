@@ -221,6 +221,8 @@ func t3Threads(d Deps, st *state, ss []Session, sesErr error, watch projects, pa
 		}
 		return procs, procErr
 	}
+	// a box's processes (RemoteProcs), read once per box on a run when one of its threads on ⏳ is quiet too long
+	readBox := boxReader(d)
 	var states []sessionstate.State
 	statesRead := false
 	stop := "" // why no more threads are read on this run
@@ -355,9 +357,15 @@ func t3Threads(d Deps, st *state, ss []Session, sesErr error, watch projects, pa
 				return
 			}
 			var h waitHold
-			why := "it runs on " + host + ", whose processes the Mac does not read"
+			var why string
 			if host == "" {
 				h, why, _ = waitingOn(d, readProcs, ss, sesErr, states, who, r.SessionID, th.LastReply, from)
+			} else { // 12-05: quotes:m1's job and waiter ran on the Legion, where the Mac's process list does not reach
+				var err error
+				if h, why, err = boxHold(d, readBox, host, id, who, th.LastReply, from); err != nil {
+					failed(err.Error()) // never a hold, and never a "job may be gone" guess
+					return
+				}
 			}
 			switch {
 			case why == "" && h.purpose != "": // idle on purpose: said once per thread and purpose (Typed keeps it window+resend), not per spell
@@ -370,9 +378,13 @@ func t3Threads(d Deps, st *state, ss []Session, sesErr error, watch projects, pa
 					"and no bus line from it for %d min: over %d h, so check that its waiter still wakes it. %s",
 					name, idle, h.onBusText(), h.waiter, int(quiet.Minutes()), int(t3WaitingFor.Hours()), tail)})
 			case why == "":
-				out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min after a ⏳ reply, WAITING ON %s (%s) with its bus waiter %s live, "+
+				live := " with its bus waiter " + h.waiter + " live"
+				if h.waiter == "" { // a box job alone holds it
+					live = ""
+				}
+				out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min after a ⏳ reply, WAITING ON %s (%s)%s, "+
 					"and no bus line from it for %d min: over %d h, so check that %s still moves. %s",
-					name, idle, h.item, h.by, h.waiter, int(quiet.Minutes()), int(t3WaitingFor.Hours()), h.item, tail)})
+					name, idle, h.item, h.by, live, int(quiet.Minutes()), int(t3WaitingFor.Hours()), h.item, tail)})
 			default:
 				out = append(out, [2]string{key, fmt.Sprintf("%s is idle %d min after a ⏳ reply, with no bus line from it for %d min: its job may be gone. Not held as waiting: %s. %s",
 					name, idle, int(quiet.Minutes()), why, tail)})
@@ -525,6 +537,13 @@ func T3RemoteDry(d Deps) (lines []string, failed bool) {
 	watch, wa := watched(d.Home)
 	park, pa := readParked(d.Home)
 	read, seen := d.RemoteThread, map[string]bool{}
+	whoOf := map[string]string{}                         // "host id" -> project:role
+	if rs, _, err := remoteThreads(d.Home); err == nil { // a failure is said below
+		for _, r := range rs {
+			whoOf[r.host+" "+r.id] = r.project + ":" + r.role
+		}
+	}
+	readBox := boxReader(d)
 	if read != nil {
 		d.RemoteThread = func(host, id string) (T3Thread, error) {
 			seen[host+" "+id] = true
@@ -540,6 +559,11 @@ func T3RemoteDry(d Deps) (lines []string, failed bool) {
 			lines = append(lines, fmt.Sprintf("%s on %s: status %s, %s, %d open request(s), %d background job(s), last change %s (%d min ago). %s",
 				id, host, th.Status, run, th.Pending, len(th.Background), th.Updated.Local().Format("2006-01-02 15:04"),
 				int(d.Now.Sub(th.Updated).Minutes()), t3Reply(th)))
+			if statusMark(th.LastReply) == "⏳" && !th.Active && th.Status != "running" {
+				l, bad := boxHoldLine(d, readBox, host, id, whoOf[host+" "+id], th)
+				lines = append(lines, l)
+				failed = failed || bad
+			}
 			return th, nil
 		}
 	}
@@ -779,4 +803,80 @@ func statusMark(text string) string {
 // NewestThread is newestThread for crius-spawn: -resume and -move go to the thread wakewatch watches for the role.
 func NewestThread(home, project, role string, r sessionstate.State, states []sessionstate.State) string {
 	return newestThread(home, project, role, r, states)
+}
+
+// boxReader reads a box's process list with d.RemoteProcs at most once per box: the list, or why it could not.
+func boxReader(d Deps) func(host string) ([]Proc, error) {
+	type boxRead struct {
+		ps  []Proc
+		err error
+	}
+	boxes := map[string]boxRead{}
+	return func(host string) ([]Proc, error) {
+		b, ok := boxes[host]
+		if !ok {
+			if d.RemoteProcs == nil {
+				b.err = errors.New("this run cannot read processes on other machines")
+			} else {
+				b.ps, b.err = d.RemoteProcs(host)
+			}
+			boxes[host] = b
+		}
+		return b.ps, b.err
+	}
+}
+
+// BoxProcsMark is the line BoxProcs prints between its ps lines and its "<pid> <thread id>" lines.
+const BoxProcsMark = "#T3CODE_THREAD_ID"
+
+// BoxProcs is the shell line that lists every process on a box (Linux procps: pid, ppid, etime, CPU time, command), then
+// BoxProcsMark, then "<pid> <thread>" for each process of this user whose environment names a T3 Code thread
+// (T3CODE_THREAD_ID: T3 starts each thread's claude with it). A process of another user, or one that ends while it reads,
+// names none.
+const BoxProcs = `ps -eww -o pid=,ppid=,etime=,time=,args= || exit; echo '` + BoxProcsMark + `'; ` +
+	`for f in /proc/[0-9]*/environ; do t=$(tr '\0' '\n' < "$f" 2>/dev/null | sed -n 's/^T3CODE_THREAD_ID=//p' | head -n 1); ` +
+	`[ -n "$t" ] || continue; p=${f#/proc/}; echo "${p%/environ} $t"; done`
+
+// boxHold is waitingOn for thread id of who on host, a box: its claudes are the processes whose environment names the
+// thread and whose parent's does not (threadClaudes), in the box's own process list (read). A Bash task under such a
+// claude is its job at work, waiter or not, as a job T3 lists is (th.Background): 12-05, quotes:m1 drew "its job may be
+// gone" 3 times while its run went on there. A list that cannot be read is err, never a hold or a why.
+func boxHold(d Deps, read func(string) ([]Proc, error), host, id, who, lastReply string, since time.Time) (h waitHold, why string, err error) {
+	ps, err := read(host)
+	if err != nil {
+		return h, "", fmt.Errorf("could not read %s thread %s: %v", host, id, err)
+	}
+	pids := threadClaudes(ps, id)
+	if len(pids) == 0 {
+		return h, "no live claude of it was found on " + host + ", so no bus waiter under it", nil
+	}
+	if h, why, _ = waitingUnder(d, ps, pids, who, lastReply, since); why == "" {
+		return h, "", nil
+	}
+	if pid, what, ok := ownJobOf(ps, pids); ok {
+		return waitHold{item: fmt.Sprintf("its own background job (pid %d)", pid), by: "a Bash task under its claude on " + host + ": " + what}, "", nil
+	}
+	return h, why, nil
+}
+
+// boxHoldLine says, for the dry run, what the box's own processes say of thread id of who on host whose last reply ends
+// on ⏳ (boxHold), whatever its idle time: held and on what, not held and why, or the read that failed (bad).
+func boxHoldLine(d Deps, read func(string) ([]Proc, error), host, id, who string, th T3Thread) (line string, bad bool) {
+	at := id + " on " + host + ": box hold: "
+	h, why, err := boxHold(d, read, host, id, who, th.LastReply, th.Updated)
+	waiter := ""
+	if h.waiter != "" {
+		waiter = ", bus waiter " + h.waiter + " live"
+	}
+	switch {
+	case err != nil:
+		return at + err.Error(), true
+	case why != "":
+		return at + "not held: " + why, false
+	case h.purpose != "":
+		return fmt.Sprintf("%sheld: IDLE, waiting on purpose: %q%s", at, h.purpose, waiter), false
+	case h.item == "":
+		return fmt.Sprintf("%sheld: WAITING ON ITS BUS (%s)%s", at, h.onBusText(), waiter), false
+	}
+	return fmt.Sprintf("%sheld: WAITING ON %s (%s)%s", at, h.item, h.by, waiter), false
 }
