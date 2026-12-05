@@ -1,14 +1,12 @@
 package digest
 
 import (
-	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"regexp"
 	"slices"
 	"sort"
@@ -287,38 +285,11 @@ func openNeeds(db *sql.DB, g *Goal) (open []string, note string, err error) {
 	return ownerAnswers(db, g)
 }
 
-// readGoal reads a lead's GOAL block from its status file, or from the git object when the lead names one (its
-// committed copy, not a checkout's). An object git cannot read is an error, never LOST.
-func readGoal(l ingest.Lead) (*Goal, error) {
-	if l.Repo == "" {
-		return ReadGoal(l.StatusFile)
-	}
-	b, err := GitStatus(l)
-	if err != nil {
-		return nil, err
-	}
-	g, err := ParseGoal(string(b))
-	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", l.Repo, l.StatusFile, err)
-	}
-	return g, nil
-}
+// readGoal reads a lead's GOAL block (ingest.ReadGoal: bus-post reads it the same way).
+func readGoal(l ingest.Lead) (*Goal, error) { return ingest.ReadGoal(l) }
 
-// GitStatus reads the git object a lead names as its status file (l.Repo set), as the GOAL block is read from it.
-func GitStatus(l ingest.Lead) ([]byte, error) {
-	var out, errb bytes.Buffer
-	// --end-of-options: an object from projects.toml that starts with '-' is never read as an option.
-	cmd := exec.Command("git", "-C", l.Repo, "cat-file", "blob", "--end-of-options", l.StatusFile)
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
-		why, _, _ := strings.Cut(strings.TrimSpace(errb.String()), "\n") // one report line
-		if len(why) > 200 {
-			why = why[:200] + "…"
-		}
-		return nil, fmt.Errorf("%s %s: git cat-file: %v: %s", l.Repo, l.StatusFile, err, why)
-	}
-	return out.Bytes(), nil
-}
+// GitStatus reads the git object a lead names as its status file (ingest.GitStatus).
+func GitStatus(l ingest.Lead) ([]byte, error) { return ingest.GitStatus(l) }
 
 // staleness says a lead's GOAL block is stale when the lead posted a DONE or a restart request (store.RestartWord, as
 // the line's type or in its text: "INFO … — READY-RESTART notes=… next=…") on the Crius bus after its stamp (Crius GO

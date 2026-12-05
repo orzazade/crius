@@ -41,10 +41,12 @@ type Goal struct {
 // ErrLost is a status file with no GOAL block: the lead is lost (RULES 3.3).
 var ErrLost = errors.New("no GOAL block (lead LOST)")
 
-// Unreadable is a GOAL block outside the grammar: the line and why, never a guess at what was meant.
+// Unreadable is a GOAL block outside the grammar: the line and why, never a guess at what was meant. Fix is the one-line
+// fix from RULES 3.1 for that why, given where the why is found, so the two cannot drift apart; bus-post shows it when it
+// refuses a lead's DONE (Crius nudged leads by hand three times on 12-05 with these fixes).
 type Unreadable struct {
-	Line int
-	Why  string
+	Line     int
+	Why, Fix string
 }
 
 func (u *Unreadable) Error() string {
@@ -61,6 +63,9 @@ var (
 	// The rows claim of RULES 3.1: "rows: X of Y", then the end, " in <row file>" and/or "; <command>".
 	rowsClaimRe = regexp.MustCompile(`(?i)^rows: (0|[1-9]\d*) of [1-9]\d*(?: in [^;]+)?(?:;.*)?$`)
 )
+
+// fieldHint is what each one-line field of RULES 3.1 holds, for the fix of a missing one.
+var fieldHint = map[string]string{"Goal": "the end goal", "Next": "next milestone", "Needs owner": `what, or "nothing"`}
 
 // ReadGoal reads the GOAL block of a status file. A file that cannot be read is an error of its own: it is never
 // reported as LOST.
@@ -117,15 +122,17 @@ func ParseGoal(text string) (*Goal, error) {
 	if at < 0 {
 		return nil, ErrLost
 	}
-	bad := func(i int, why string) error { return &Unreadable{i + 1, why} }
+	bad := func(i int, why, fix string) error { return &Unreadable{i + 1, why, fix} }
+	const headingFix = "write the heading as ## GOAL (YYYY-MM-DD HH:MM), the time of this update, with nothing after it"
+	const oneLine = " (a wrapped line breaks the block; longer text goes below the block)"
 	m := headingRe.FindStringSubmatch(strings.TrimRight(lines[at], " \t\r"))
 	if m == nil {
-		return nil, bad(at, "heading needs (YYYY-MM-DD HH:MM)")
+		return nil, bad(at, "heading needs (YYYY-MM-DD HH:MM)", headingFix)
 	}
 	g := &Goal{}
 	var err error
 	if g.Updated, err = time.ParseInLocation("2006-01-02 15:04", m[1], time.Local); err != nil {
-		return nil, bad(at, "heading needs (YYYY-MM-DD HH:MM)")
+		return nil, bad(at, "heading needs (YYYY-MM-DD HH:MM)", headingFix)
 	}
 	// next returns the index and text of the next non-blank line (len(lines) at the end).
 	next := func() (int, string) {
@@ -140,7 +147,7 @@ func ParseGoal(text string) (*Goal, error) {
 		i, l := next()
 		v, ok := strings.CutPrefix(l, name+": ")
 		if !ok {
-			return "", bad(i, "want "+name+":")
+			return "", bad(i, "want "+name+":", "this line must be '"+name+": <"+fieldHint[name]+">' on one line; if it is the wrapped end of the line above, join it back"+oneLine)
 		}
 		return v, nil
 	}
@@ -158,18 +165,18 @@ func ParseGoal(text string) (*Goal, error) {
 			text, refs = text[:k], strings.TrimSpace(text[k+len(" · "):])
 		}
 		if State(ms[1][0]) == Done && refs == "" {
-			return nil, bad(i, "a done milestone needs refs after ·")
+			return nil, bad(i, "a done milestone needs refs after ·", "end the [x] line with ' · <refs: sha, run id, bus line>' on that same line"+oneLine)
 		}
 		g.Milestones = append(g.Milestones, Milestone{State(ms[1][0]), text, refs})
 		i, l = next()
 	}
 	switch {
 	case strings.HasPrefix(l, "- ["):
-		return nil, bad(i, "not in the grammar")
+		return nil, bad(i, "not in the grammar", "a milestone is '- [x] ', '- [~] ' or '- [ ] ' and its text on one line"+oneLine)
 	case len(g.Milestones) == 0:
-		return nil, bad(i, "want at least one milestone")
+		return nil, bad(i, "want at least one milestone", "after the Goal: line come the milestones, one per line: '- [ ] <milestone>'; the goal is one line"+oneLine)
 	case !strings.HasPrefix(l, "Done:"):
-		return nil, bad(i, "not in the grammar")
+		return nil, bad(i, "not in the grammar", "after the milestones comes 'Done: N% (<how it was counted>)'; each milestone is one line"+oneLine)
 	}
 	d := doneRe.FindStringSubmatch(l)
 	n := -1
@@ -177,7 +184,7 @@ func ParseGoal(text string) (*Goal, error) {
 		n, _ = strconv.Atoi(d[1])
 	}
 	if n < 0 || n > 100 {
-		return nil, bad(i, "want Done: N% (how it was counted)")
+		return nil, bad(i, "want Done: N% (how it was counted)", "write 'Done: N% (<how it was counted>)' with N from 0 to 100, on one line")
 	}
 	g.Done, g.DoneHow = n, d[2]
 	if g.Next, err = field("Next"); err != nil {

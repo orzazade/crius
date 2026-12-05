@@ -124,3 +124,36 @@ func TestReadGoalFailsLoudOnAnUnreadableFile(t *testing.T) {
 		t.Fatal(g, err)
 	}
 }
+
+// Every unreadable block carries the one-line fix bus-post shows when it refuses the lead's DONE.
+func TestEveryUnreadableBlockHasAFix(t *testing.T) {
+	ok := "## GOAL (2026-12-05 23:58)\nGoal: g\n- [x] m · abc1234\nDone: 100% (1 of 1)\nNext: n\nNeeds owner: nothing\n"
+	for _, c := range []struct{ from, to, why string }{
+		{"## GOAL (2026-12-05 23:58)", "## GOAL (2026-12-05)", "heading needs"},
+		{"## GOAL (2026-12-05 23:58)", "## GOAL (2026-13-05 23:58)", "heading needs"},
+		{"Goal: g", "goal: g", "want Goal:"},
+		{" · abc1234", "", "needs refs"},
+		{"- [x] m · abc1234", "- [X] m", "not in the grammar"},
+		{"- [x] m · abc1234", "", "at least one milestone"},
+		{"Done: 100%", "  wrapped\nDone: 100%", "not in the grammar"},
+		{"Done: 100% (1 of 1)", "Done: 101% (1 of 1)", "want Done:"},
+		{"Next: n", "next: n", "want Next:"},
+		{"Needs owner: nothing", "Needs owner:", "want Needs owner:"},
+	} {
+		_, err := ParseGoal(strings.Replace(ok, c.from, c.to, 1))
+		var u *Unreadable
+		if !errors.As(err, &u) || !strings.Contains(u.Why, c.why) || u.Fix == "" {
+			t.Errorf("%q -> %q: want unreadable %q with a fix, got %v (fix %q)", c.from, c.to, c.why, err, fixOf(u))
+		}
+	}
+	if _, err := ParseGoal(ok); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fixOf(u *Unreadable) string {
+	if u == nil {
+		return ""
+	}
+	return u.Fix
+}

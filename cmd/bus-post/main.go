@@ -17,6 +17,9 @@
 // A text over the bus limit (300 runes) is posted cut, with the whole text in a note next to the bus log; a VERIFIED,
 // NEED-OWNER or LEARNED is refused instead (overflow.go has the rules).
 //
+// A DONE from a lead listed in projects.toml leads is refused while the goal report cannot read its GOAL block, with the
+// parser's line, why and fix (goalcheck.go).
+//
 // A recipient name with a project part is lower case: a line to quotes:P5 went unread for 2 h (quotes:lead 04:58).
 //
 // A project's table in ~/.crius/bus.toml adds the guards in guards.go: hex words must be commits, and one live run at a
@@ -203,6 +206,11 @@ func postLine(args []string, now time.Time, stderr io.Writer) int {
 	}
 	if typ == "VERIFIED" {
 		if err := checkRunLog(text); err != nil {
+			return refuse(stderr, "%v", err)
+		}
+	}
+	if typ == "DONE" {
+		if err := goalReadable(store.Home(), from, stamp); err != nil {
 			return refuse(stderr, "%v", err)
 		}
 	}
