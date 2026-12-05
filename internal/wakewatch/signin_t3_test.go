@@ -101,7 +101,9 @@ func TestAWeekAfterItsResetIsMeasuredByT3OrSaysWhatTheStoreShows(t *testing.T) {
 			"insert into quota_response (source_key, responded) values ('t3quota:f2', 1)",
 		}, WeekOK, "measured"},
 		{"nothing in the store since the reset", []string{onThird, req("r-1", "s-fake", -time.Hour)},
-			WeekUnknown, "no request on it in the Mac store since (other machines, runs on no known login and claude.ai are not read)"},
+			WeekUnknown, "no request on it in the Mac store since (other machines and claude.ai are not read)"},
+		{"a run on no known login since the reset", []string{onThird, req("r-1", "s-fake", -time.Hour), req("r-2", "s-daemon", time.Hour)},
+			WeekUnknown, "no Mac request named it since, but a run on no known login came at"},
 		{"a request since the reset", []string{onThird, req("r-1", "s-fake", time.Hour)},
 			WeekUnknown, "a request ran on it since"},
 		{"a request in the reset's own second", []string{onThird, req("r-1", "s-fake", 400*time.Millisecond)},
@@ -140,8 +142,8 @@ func TestAWeekAfterItsResetIsMeasuredByT3OrSaysWhatTheStoreShows(t *testing.T) {
 	}
 }
 
-// A store whose requests cannot be read is a source unread under its own name.
-func TestUnreadableStoreRequestsAreAnUnreadSource(t *testing.T) {
+// A store whose requests cannot be read: the row, not known and alerting, says so.
+func TestUnreadableStoreRequestsAreSaidInTheRow(t *testing.T) {
 	withThirdLogin(t)
 	home := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(home, "state"), 0o700); err != nil {
@@ -151,7 +153,7 @@ func TestUnreadableStoreRequestsAreAnUnreadSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := Signins(SigninReads{Status: reads(t, nil), Login: logins(nil), Spool: spools(t, nil)}, home, time.Unix(1795323600, 0).Add(2*time.Hour))
-	if w.Unread[storeRequests] == "" {
-		t.Fatalf("Unread = %v, want %q named", w.Unread, storeRequests)
+	if r := rowOf(t, w, "third"); r.Week != WeekUnknown || !strings.Contains(r.WeekWhy, "the Mac store's requests could not be read") {
+		t.Fatalf("week %s (%s), want not known with the failed read", r.Week, r.WeekWhy)
 	}
 }

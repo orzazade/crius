@@ -601,9 +601,6 @@ func SigninTable(w SigninWatch, loc *time.Location) string {
 	return b.String()
 }
 
-// storeRequests names the Mac store's requests where a spool read would name a machine (quota.NewestRequests).
-const storeRequests = "mac store requests"
-
 // sinceReset adds to each row whose week reset with no sample since what the Mac store shows of its login since the reset
 // (12-06 00:14: max3 read "no sample since", and nothing in the store had run on it). It never says "nothing ran": the
 // week is spent on other machines, by runs on no known login and on claude.ai too, and none of those is read (reviews of
@@ -619,21 +616,23 @@ func sinceReset(w SigninWatch, home string) {
 		return
 	}
 	newest, err := quota.NewestRequests(home, since)
-	if err != nil {
-		w.Unread[storeRequests] = err.Error()
+	if newest == nil && err == nil { // no store: nothing to say
 		return
 	}
-	if newest == nil { // no store: nothing to say
-		return
-	}
+	ran := func(t, ended time.Time) bool { return !t.IsZero() && !t.Before(ended) }
 	for i := range w.Rows {
 		r := &w.Rows[i]
 		switch {
 		case r.ended.IsZero():
-		case !newest[r.Login].IsZero() && !newest[r.Login].Before(r.ended):
+		case err != nil: // the row is not known and alerts: it carries the failed read (review of e63ffbf)
+			r.WeekWhy += "; the Mac store's requests could not be read: " + err.Error()
+		case ran(newest[r.Login], r.ended):
 			r.WeekWhy += "; a request ran on it since (" + newest[r.Login].Local().Format("01-02 15:04") + ")"
+		case ran(newest[""], r.ended):
+			r.WeekWhy += "; no Mac request named it since, but a run on no known login came at " + newest[""].Local().Format("01-02 15:04") +
+				" (other machines and claude.ai are not read)"
 		default:
-			r.WeekWhy += "; no request on it in the Mac store since (other machines, runs on no known login and claude.ai are not read)"
+			r.WeekWhy += "; no request on it in the Mac store since (other machines and claude.ai are not read)"
 		}
 	}
 }
