@@ -212,3 +212,34 @@ func TestABoxAskReachesTheQueueWhenTheTabsCannotBeRead(t *testing.T) {
 		t.Fatalf("want the thread's ask queued with the tabs unread, got %+v", rows)
 	}
 }
+
+// Review of f4abef6, P2-1: a tab's ask is read only for a lead. A thread that is no lead's asks the owner only with the
+// ❓ status mark ("blocked on the owner", which the idle rule keeps quiet for it); a bare question or an ask label from
+// it is for its lead. A lead's thread asks by the tab rule (a question, a label or ❓).
+func TestOnlyALeadsThreadAsksWithoutTheQuestionMark(t *testing.T) {
+	const bare = "The graph check found 2 gaps.\nShall I re-run it with the new rules?"
+	home := askHome(t, "shop:m1 legion mcp:m1\nshop:lead legion mcp:l1\nshop:qa legion mcp:q1\n", "")
+	testutil.Write(t, filepath.Join(home, "projects.toml"), "[projects.shop]\nname = \"Shop\"\ncwd = [\"/x\"]\nleads = { lead = \"/nowhere/STATUS.md\" }\n")
+	f := &fake{threads: map[string]T3Thread{
+		"legion/mcp:m1": {Status: "completed", Updated: t0.Add(-15 * time.Minute), LastReply: bare},
+		"legion/mcp:l1": {Status: "completed", Updated: t0.Add(-15 * time.Minute), LastReply: bare},
+		"legion/mcp:q1": {Status: "completed", Updated: t0.Add(-15 * time.Minute), LastReply: "Needs you: pick the test tenant"},
+	}}
+	runOnce(t, home, f, t0)
+	rows := threadRows(t, home, t0)
+	if len(rows) != 1 || rows[0].Screen != "shop:lead" {
+		t.Fatalf("want one row, from the lead's thread, got %+v", rows)
+	}
+}
+
+// Review of f4abef6, P2-2: a message to the thread after its ask (the owner answered in the thread, or Crius clicked)
+// means the ask is answered or being answered: no row.
+func TestABoxAskAnsweredInItsThreadMakesNoRow(t *testing.T) {
+	home := askHome(t, "shop:m1 legion mcp:m1\n", "")
+	f := &fake{threads: map[string]T3Thread{"legion/mcp:m1": {Status: "completed", Updated: t0.Add(-15 * time.Minute),
+		LastReply: twoAsks, Unanswered: true}}}
+	runOnce(t, home, f, t0)
+	if rows := threadRows(t, home, t0); len(rows) != 0 {
+		t.Fatalf("an ask answered in its thread made a row: %+v", rows)
+	}
+}

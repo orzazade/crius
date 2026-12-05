@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/orzazade/crius/internal/ownerqueue"
 	"github.com/orzazade/crius/internal/quota"
 	"github.com/orzazade/crius/internal/sessionstate"
 )
@@ -192,7 +193,7 @@ func t3Idle(d Deps, st *state, ss []Session, sesErr error, watch projects, park 
 // A thread whose last reply asks the owner (ownerqueue.Asks), not running and on no open request, goes to sa as a lead
 // tab's ask does: the owner queue gets a row once it is 10 min old (12-05: m1 on the Legion asked the owner two
 // questions only in its reply, and no row was made). A WAIT on the bus keeps its idle alerts quiet, not that ask. A
-// builder asks its lead, not the owner: its reply is never noted.
+// role that is no lead asks the owner only with ❓; a builder asks its lead, never the owner: its reply is not noted.
 func t3Threads(d Deps, st *state, ss []Session, sesErr error, watch projects, park parked, prompted map[string]bool, mac bool, sa *screenAsks) [][2]string {
 	if d.Thread == nil && mac {
 		return nil
@@ -211,8 +212,15 @@ func t3Threads(d Deps, st *state, ss []Session, sesErr error, watch projects, pa
 		}
 	}
 	var down accountsDown
-	var done map[string]bool // read once a thread is idle
-	var procs []Proc         // read once a role on ⏳ is quiet too long (waitingOn)
+	var done map[string]bool  // read once a thread is idle
+	var leads map[string]bool // projects.toml's lead roles, read once a thread asks without ❓; none when it cannot be read
+	isLead := func(who string) bool {
+		if leads == nil {
+			_, _, _, leads, _ = finishedLeads(d.Home)
+		}
+		return leads[strings.ToLower(who)]
+	}
+	var procs []Proc // read once a role on ⏳ is quiet too long (waitingOn)
 	var procErr error
 	procsRead := false
 	readProcs := func() ([]Proc, error) {
@@ -261,13 +269,17 @@ func t3Threads(d Deps, st *state, ss []Session, sesErr error, watch projects, pa
 		if th.Settled || finishedChild(th) && !builder {
 			return
 		}
-		if !builder && th.Status != "running" && !th.Active && th.Pending == 0 && !billingStop(th.LastReply) {
+		// a message after the reply (the owner's answer in the thread, a Crius click) answers it; a role that is no lead
+		// asks the owner only with ❓, "blocked on the owner": a bare question or label from it is for its lead (review of
+		// f4abef6, P2-1 and P2-2)
+		if reply := strings.TrimSpace(th.LastReply); !builder && th.Status != "running" && !th.Active && th.Pending == 0 &&
+			!th.Unanswered && !billingStop(reply) && (ownerqueue.Status(reply) == "❓" || ownerqueue.Asks(reply) && isLead(who)) {
 			box := host
 			if box == "" {
 				box = "mac"
 			}
 			// keyed as a tab's ask is, "<where>:<what>": the thread's next ask rewrites its row
-			sa.noteReply(d, who, "t3:"+box+":"+id+":"+hash(th.LastReply), strings.TrimSpace(th.LastReply), th.Updated)
+			sa.noteReply(d, who, "t3:"+box+":"+id+":"+hash(th.LastReply), reply, th.Updated)
 		}
 		if w.silent && !builder { // its WAIT runs: quiet, but its ask is noted above (as a tab's with its WAIT)
 			return
