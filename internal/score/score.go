@@ -66,9 +66,9 @@ type Result struct {
 	Self       int               // VERIFIED lines left out as self checks
 	Skipped    int               // dated bus lines that do not fit the bus grammar (store.ParseLine), so not read
 	Passes     map[string]Pass   // by ticket
-	ByFileTime int               // file passes dated by the file's modified time: the file holds no date before the pass
+	Vanished   int               // files gone between listing and reading a folder, skipped
 	BadEscapes int               // escapes.tsv rows whose date does not parse, not counted
-	Missing    map[string]string // source -> "no <path>" for a source that does not exist (bus, escapes, runs, queue)
+	Missing    map[string]string // source -> "no <path>" for a source that does not exist (bus, runs, tickets, transcripts, escapes, queue)
 }
 
 // line is one dated bus line; raw is the line as written.
@@ -191,12 +191,21 @@ func readBus(home string) (lines []line, raw map[string][]string, skipped int, e
 	return lines, raw, skipped, nil
 }
 
-// passes finds every full ticket-check pass in tool output only: on bus lines other than a DONE (the line's day), in
-// the run logs under runs and the ticket-check*.txt files under state/tickets (the last date in the file before the
-// summary line; with none, the file's modified day, counted in byFileTime), and in the tool_result lines of the session
-// transcripts the playbook keeps under state/playbook/run (the line's "timestamp" day). bus/notes (a long DONE's whole
-// text) and other state/tickets files (handovers, ready-for-qa notes) are a builder's own words and never count.
-func passes(home string, lines []line) (ps map[string]Pass, byFileTime int, err error) {
+// beforeRead runs before a pass file is read; a test removes the file there to make it vanish mid-walk.
+var beforeRead = func(path string) {}
+
+// passes finds every full ticket-check pass in tool output only:
+//   - bus lines other than a DONE (the line's day);
+//   - run logs under runs whose name holds "ticketcheck" or "ticket-check" (as every ticket-check run log there is
+//     named) and ticket-check*.txt files under state/tickets: the file's modified day (the run's time), or a date on
+//     the summary line itself; a date on another line is evidence (a deploy time), not the run;
+//   - in the session transcripts the playbook keeps under state/playbook/run, the result of a Bash tool call whose
+//     command runs ticket-check (the result's "timestamp" day); a tail of a bus log or a subagent's report is no run.
+//
+// bus/notes (a long DONE's whole text) and other state/tickets files (handovers, ready-for-qa notes) are a builder's
+// own words and never count. A file gone between listing and reading is skipped and counted in vanished; a folder that
+// does not exist is noted by Count.
+func passes(home string, lines []line) (ps map[string]Pass, vanished int, err error) {
 	ps = map[string]Pass{}
 	add := func(ticket, day string) {
 		p, ok := ps[ticket]
@@ -220,10 +229,23 @@ func passes(home string, lines []line) (ps map[string]Pass, byFileTime int, err 
 			scan(l.text, l.date)
 		}
 	}
+	gone := func(err error) bool {
+		if errors.Is(err, fs.ErrNotExist) {
+			vanished++
+			return true
+		}
+		return false
+	}
 	key := []byte("checks passed")
 	walk := func(dir string, each func(path string, d fs.DirEntry) error) error {
-		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+			return nil // no such folder: Count notes it as a missing source
+		}
+		return filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
+				if gone(err) {
+					return nil
+				}
 				return err
 			}
 			if d.Type().IsRegular() {
@@ -231,18 +253,24 @@ func passes(home string, lines []line) (ps map[string]Pass, byFileTime int, err 
 			}
 			return nil
 		})
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil // a home with no such folder has no pass there
-		}
-		return err
 	}
 	scanFile := func(path string, d fs.DirEntry) error {
+		beforeRead(path)
 		b, err := os.ReadFile(path)
-		if err != nil || !bytes.Contains(b, key) {
+		if err != nil {
+			if gone(err) {
+				return nil
+			}
 			return err
+		}
+		if !bytes.Contains(b, key) {
+			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
+			if gone(err) {
+				return nil
+			}
 			return err
 		}
 		s := string(b)
@@ -250,21 +278,28 @@ func passes(home string, lines []line) (ps map[string]Pass, byFileTime int, err 
 			if s[m[4]:m[5]] != s[m[6]:m[7]] {
 				continue
 			}
-			day := ""
-			for _, d := range dayRe.FindAllString(s[:m[0]], -1) {
+			start := strings.LastIndexByte(s[:m[0]], '\n') + 1
+			end := len(s)
+			if k := strings.IndexByte(s[m[1]:], '\n'); k >= 0 {
+				end = m[1] + k
+			}
+			day := info.ModTime().Local().Format("2006-01-02")
+			if d := dayRe.FindString(s[start:end]); d != "" {
 				if _, err := time.Parse("2006-01-02", d); err == nil {
 					day = d
 				}
-			}
-			if day == "" {
-				day = info.ModTime().Local().Format("2006-01-02")
-				byFileTime++
 			}
 			add(s[m[2]:m[3]], day)
 		}
 		return nil
 	}
-	if err := walk(filepath.Join(home, "runs"), scanFile); err != nil {
+	err = walk(filepath.Join(home, "runs"), func(path string, d fs.DirEntry) error {
+		if n := d.Name(); !strings.Contains(n, "ticketcheck") && !strings.Contains(n, "ticket-check") {
+			return nil
+		}
+		return scanFile(path, d)
+	})
+	if err != nil {
 		return nil, 0, err
 	}
 	err = walk(filepath.Join(home, "state", "tickets"), func(path string, d fs.DirEntry) error {
@@ -276,33 +311,84 @@ func passes(home string, lines []line) (ps map[string]Pass, byFileTime int, err 
 	if err != nil {
 		return nil, 0, err
 	}
-	toolResult := []byte(`"type":"tool_result"`)
 	err = walk(filepath.Join(home, "state", "playbook", "run"), func(path string, _ fs.DirEntry) error {
+		beforeRead(path)
 		f, err := os.Open(path)
 		if err != nil {
+			if gone(err) {
+				return nil
+			}
 			return err
 		}
 		defer f.Close()
-		r := bufio.NewReaderSize(f, 1<<20)
-		for {
-			b, err := r.ReadBytes('\n')
-			if bytes.Contains(b, key) && bytes.Contains(b, toolResult) { // tool output, not the session's own text
-				// the transcript's time is UTC; the day is the local one, as every other day here
-				if m := tsRe.FindSubmatch(b); m != nil {
-					if at, err := time.Parse(time.RFC3339, string(m[1])); err == nil {
-						scan(string(b), at.Local().Format("2006-01-02"))
+		return scanTranscript(f, scan)
+	})
+	return ps, vanished, err
+}
+
+// A transcript line as Claude Code writes it: a tool_use block in an assistant line, its tool_result in a user line.
+type transcriptLine struct {
+	Timestamp string `json:"timestamp"`
+	Message   struct {
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+}
+
+type block struct {
+	Type      string                   `json:"type"`
+	ID        string                   `json:"id"`
+	Name      string                   `json:"name"`
+	ToolUseID string                   `json:"tool_use_id"`
+	Input     struct{ Command string } `json:"input"`
+	Content   json.RawMessage          `json:"content"`
+}
+
+// scanTranscript scans the result of each Bash tool call whose command runs ticket-check, on the result's local day.
+// Lines that are not JSON or not this shape are skipped: a transcript holds many kinds of line.
+func scanTranscript(f io.Reader, scan func(s, day string)) error {
+	runs := map[string]bool{} // tool_use ids of Bash calls running ticket-check
+	r := bufio.NewReaderSize(f, 1<<20)
+	for {
+		b, err := r.ReadBytes('\n')
+		if bytes.Contains(b, []byte(`"tool_use"`)) || bytes.Contains(b, []byte(`"tool_result"`)) {
+			var l transcriptLine
+			var blocks []block
+			if json.Unmarshal(b, &l) == nil && json.Unmarshal(l.Message.Content, &blocks) == nil {
+				for _, c := range blocks {
+					switch {
+					case c.Type == "tool_use" && c.Name == "Bash" && strings.Contains(c.Input.Command, "ticket-check"):
+						runs[c.ID] = true
+					case c.Type == "tool_result" && runs[c.ToolUseID]:
+						// the transcript's time is UTC; the day is the local one, as every other day here
+						if at, err := time.Parse(time.RFC3339, l.Timestamp); err == nil {
+							scan(resultText(c.Content), at.Local().Format("2006-01-02"))
+						}
 					}
 				}
 			}
-			if err == io.EOF {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
 		}
-	})
-	return ps, byFileTime, err
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// resultText is a tool_result's content: a string, or the text of its text blocks.
+func resultText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct{ Text string }
+	json.Unmarshal(raw, &parts) // not text blocks: no text
+	var out []string
+	for _, p := range parts {
+		out = append(out, p.Text)
+	}
+	return strings.Join(out, "\n")
 }
 
 // ticketProject files a ticket under the bus log that names it on the most lines; crius.log (Crius's own bus, which
@@ -338,7 +424,7 @@ func Count(home string) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	ps, byFileTime, err := passes(home, lines)
+	ps, vanished, err := passes(home, lines)
 	if err != nil {
 		return nil, err
 	}
@@ -347,11 +433,13 @@ func Count(home string) (*Result, error) {
 		ps[t] = p
 	}
 	r := classify(lines, ps)
-	r.Passes, r.Skipped, r.ByFileTime = ps, skipped, byFileTime
+	r.Passes, r.Skipped, r.Vanished = ps, skipped, vanished
 	r.Missing = map[string]string{}
 	for _, src := range []struct{ key, what, path string }{
 		{"bus", "bus dir ", filepath.Join(home, "bus")},
 		{"runs", "runs dir ", filepath.Join(home, "runs")},
+		{"tickets", "", filepath.Join(home, "state", "tickets")},
+		{"transcripts", "", filepath.Join(home, "state", "playbook", "run")},
 		{"escapes", "", filepath.Join(home, "state", "escapes.tsv")},
 		{"queue", "", filepath.Join(home, "state", "owner-queue.jsonl")},
 	} {

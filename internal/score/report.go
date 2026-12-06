@@ -40,9 +40,9 @@ type Totals struct {
 	OwnerAsks    int            `json:"owner_asks"`
 	Escapes      int            `json:"escapes"`
 	// Missing is source -> "no <path>" for a source that does not exist: its counts are n/a, not 0
-	Missing          map[string]string `json:"missing_sources,omitempty"`
-	PassesByFileTime int               `json:"ticket_passes_dated_by_file_time"`
-	BadEscapeRows    int               `json:"escape_rows_with_bad_date"`
+	Missing       map[string]string `json:"missing_sources,omitempty"`
+	Vanished      int               `json:"files_gone_while_read"`
+	BadEscapeRows int               `json:"escape_rows_with_bad_date"`
 }
 
 // WeekQuota is the Max quota used in an ISO week: each login's highest seven-day % per reset, spread evenly over the
@@ -111,7 +111,7 @@ func Report(home string, o Options, w io.Writer) error {
 
 func totals(r *Result) Totals {
 	t := Totals{Kinds: map[string]int{}, Self: r.Self, Skipped: r.Skipped, OwnerAsks: len(r.Asks), Escapes: len(r.Escapes),
-		Missing: r.Missing, PassesByFileTime: r.ByFileTime, BadEscapeRows: r.BadEscapes}
+		Missing: r.Missing, Vanished: r.Vanished, BadEscapeRows: r.BadEscapes}
 	for _, c := range r.Checks {
 		t.Checks++
 		t.Kinds[c.Kind]++
@@ -303,8 +303,13 @@ func text(w io.Writer, o output, haveDB bool) error {
 	if na := t.Missing["runs"]; na != "" {
 		fmt.Fprintf(w, "run logs: n/a: %s (ticket passes there not read)\n", na)
 	}
-	if t.PassesByFileTime > 0 {
-		fmt.Fprintf(w, "ticket passes dated by file time (no date in the file): %d\n", t.PassesByFileTime)
+	for _, src := range []struct{ key, label string }{{"tickets", "ticket files"}, {"transcripts", "transcripts"}} {
+		if na := t.Missing[src.key]; na != "" {
+			fmt.Fprintf(w, "%s: n/a: %s (ticket passes there not read)\n", src.label, na)
+		}
+	}
+	if t.Vanished > 0 {
+		fmt.Fprintf(w, "files gone while read, skipped: %d\n", t.Vanished)
 	}
 	if t.BadEscapeRows > 0 {
 		fmt.Fprintf(w, "escapes.tsv rows with a bad date, not counted: %d\n", t.BadEscapeRows)

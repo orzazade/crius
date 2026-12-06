@@ -211,7 +211,7 @@ func TestPassesInFilesAndTranscripts(t *testing.T) {
 2026-12-01T10:01 DONE acme:builder -> acme:lead — ticket 92222 built
 2026-12-03T10:00 DONE acme:builder -> acme:lead — ticket 92222 polish
 `)
-	note := filepath.Join(home, "runs", "acme", "tc.log")
+	note := filepath.Join(home, "runs", "acme", "acme-ticketcheck.log")
 	testutil.Write(t, note, "ticket-check 91111: 9 of 9 checks passed\n")
 	day := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
 	if err := os.Chtimes(note, day, day); err != nil {
@@ -220,7 +220,7 @@ func TestPassesInFilesAndTranscripts(t *testing.T) {
 	// 23:30Z on 12-02 is 12-03 local east of UTC and 12-02 west of it: the day must be the local one either way
 	at := time.Date(2026, 12, 2, 23, 30, 0, 0, time.UTC)
 	testutil.Write(t, filepath.Join(home, "state", "playbook", "run", "s1.jsonl"),
-		`{"type":"user","timestamp":"`+at.Format(time.RFC3339)+`","content":[{"type":"tool_result","content":"ticket-check 92222: 20 of 20 checks passed"}]}`+"\n")
+		transcript(at, "t1", "Bash", "bun ticket-check --ticket 92222", "ticket-check 92222: 20 of 20 checks passed"))
 	r, err := Count(home)
 	if err != nil {
 		t.Fatal(err)
@@ -376,6 +376,15 @@ func report(t *testing.T, home string) string {
 	return b.String()
 }
 
+// transcript gives a tool_use and its tool_result as two session transcript lines, as Claude Code writes them.
+func transcript(at time.Time, id, tool, command, result string) string {
+	ts := at.UTC().Format(time.RFC3339)
+	return `{"type":"assistant","timestamp":"` + ts + `","message":{"content":[{"type":"tool_use","id":"` + id +
+		`","name":"` + tool + `","input":{"command":"` + command + `","prompt":"` + command + `"}}]}}` + "\n" +
+		`{"type":"user","timestamp":"` + ts + `","message":{"content":[{"type":"tool_result","tool_use_id":"` + id +
+		`","content":[{"type":"text","text":"` + result + `"}]}]}}` + "\n"
+}
+
 // Re-check P1: a pass counts only from tool output: run logs, ticket-check*.txt files and tool_result transcript lines.
 // A bus note (a long DONE's whole text), a handover and a transcript's own text are a builder's words.
 func TestAPassOnlyCountsFromToolOutput(t *testing.T) {
@@ -384,10 +393,11 @@ func TestAPassOnlyCountsFromToolOutput(t *testing.T) {
 	pass := func(n string) string { return "ticket-check " + n + ": 9 of 9 checks passed\n" }
 	testutil.Write(t, filepath.Join(home, "bus", "notes", "acme-20261201T1000-ab12.txt"), pass("91234"))
 	testutil.Write(t, filepath.Join(home, "state", "tickets", "91234", "handover.md"), pass("91234"))
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	testutil.Write(t, filepath.Join(home, "state", "playbook", "run", "s1.jsonl"),
-		`{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","content":[{"type":"text","text":"`+strings.TrimSpace(pass("91234"))+`"}]}`+"\n"+
-			`{"type":"user","timestamp":"2026-12-01T10:00:00Z","content":[{"type":"tool_result","content":"`+strings.TrimSpace(pass("93001"))+`"}]}`+"\n")
-	testutil.Write(t, filepath.Join(home, "state", "tickets", "93002", "ticket-check.txt"), "2026-12-01T09:00\n"+pass("93002"))
+		`{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","message":{"content":[{"type":"text","text":"`+strings.TrimSpace(pass("91234"))+`"}]}}`+"\n"+
+			transcript(at, "t1", "Bash", "bun ticket-check --ticket 93001", strings.TrimSpace(pass("93001"))))
+	testutil.Write(t, filepath.Join(home, "state", "tickets", "93002", "ticket-check.txt"), pass("93002"))
 	r, err := Count(home)
 	if err != nil {
 		t.Fatal(err)
@@ -396,23 +406,63 @@ func TestAPassOnlyCountsFromToolOutput(t *testing.T) {
 		t.Fatalf("a pass in a bus note, a handover or transcript text must not count: passes %v, dones %+v", r.Passes, r.Dones)
 	}
 	if _, has := r.Passes["93001"]; !has {
-		t.Fatalf("a tool_result transcript pass must count: %v", r.Passes)
+		t.Fatalf("a ticket-check tool_result transcript pass must count: %v", r.Passes)
 	}
 	if _, has := r.Passes["93002"]; !has {
 		t.Fatalf("a ticket-check.txt pass must count: %v", r.Passes)
 	}
 }
 
-// Re-check P2: a pass in a file is dated by the date before it in the file; only with none by the file's time, noted.
-func TestAFilePassIsDatedFromInsideTheFile(t *testing.T) {
+// Follow-up P2-2: a transcript pass counts only in the result of a Bash command that runs ticket-check; a tail of a
+// bus log or a subagent's report quoting one is not a run.
+func TestATranscriptPassCountsOnlyFromATicketCheckCommand(t *testing.T) {
+	_, home := testutil.Temp(t)
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	testutil.Write(t, filepath.Join(home, "state", "playbook", "run", "s1.jsonl"),
+		transcript(at, "t1", "Bash", "tail -5 ~/.crius/bus/acme.log", "ticket-check 93101: 9 of 9 checks passed")+
+			transcript(at, "t2", "Agent", "check ticket 93102", "report: ticket-check 93102: 9 of 9 checks passed")+
+			transcript(at, "t3", "Bash", "bun bin/ticket-check.ts --ticket 93103", "ticket-check 93103: 9 of 9 checks passed"))
+	r, err := Count(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tail := r.Passes["93101"]
+	_, agent := r.Passes["93102"]
+	_, run := r.Passes["93103"]
+	if tail || agent || !run {
+		t.Fatalf("want only the ticket-check command's pass (93103): %v", r.Passes)
+	}
+}
+
+// Follow-up P3-3: only run logs named for ticket-check hold its passes; another run log quoting one does not count.
+func TestOnlyTicketCheckRunLogsCount(t *testing.T) {
+	_, home := testutil.Temp(t)
+	testutil.Write(t, filepath.Join(home, "runs", "acme-deploy-20261201.log"), "ticket-check 93201: 9 of 9 checks passed\n")
+	testutil.Write(t, filepath.Join(home, "runs", "acme-93202-ticketcheck-20261201.log"), "ticket-check 93202: 9 of 9 checks passed\n")
+	testutil.Write(t, filepath.Join(home, "runs", "acme-93203-ticket-check.log"), "ticket-check 93203: 9 of 9 checks passed\n")
+	r, err := Count(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, other := r.Passes["93201"]
+	_, a := r.Passes["93202"]
+	_, b := r.Passes["93203"]
+	if other || !a || !b {
+		t.Fatalf("want 93202 and 93203 only: %v", r.Passes)
+	}
+}
+
+// Follow-up P2-1: a file pass is dated by the file's time (the run's time); a date inside the file counts only on the
+// summary line itself (an evidence line before it names a deploy time, not the run).
+func TestAFilePassIsDatedByTheFileTime(t *testing.T) {
 	_, home := testutil.Temp(t)
 	testutil.Write(t, filepath.Join(home, "bus", "acme.log"), "2026-12-01T10:00 INFO acme:lead -> acme:lead — 91111 91112\n")
-	dated := filepath.Join(home, "runs", "acme", "a.log")
-	testutil.Write(t, dated, "run 2026-11-28T09:00:00\nticket-check 91111: 9 of 9 checks passed\n2026-12-04T10:00 later line\n")
-	bare := filepath.Join(home, "runs", "acme", "b.log")
-	testutil.Write(t, bare, "ticket-check 91112: 9 of 9 checks passed\n")
+	evid := filepath.Join(home, "runs", "acme", "a-ticketcheck.log")
+	testutil.Write(t, evid, "PASS walk — newer than the deploy time 2026-11-28T09:00:00Z\nticket-check 91111: 9 of 9 checks passed\n")
+	onLine := filepath.Join(home, "runs", "acme", "b-ticketcheck.log")
+	testutil.Write(t, onLine, "2026-11-29T08:00 ticket-check 91112: 9 of 9 checks passed\n")
 	day := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
-	for _, p := range []string{dated, bare} {
+	for _, p := range []string{evid, onLine} {
 		if err := os.Chtimes(p, day, day); err != nil {
 			t.Fatal(err)
 		}
@@ -421,14 +471,36 @@ func TestAFilePassIsDatedFromInsideTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p := r.Passes["91111"]; p.First != "2026-11-28" {
-		t.Fatalf("want the date before the pass in the file, 2026-11-28: %+v", p)
+	if p := r.Passes["91111"]; p.First != "2026-12-02" {
+		t.Fatalf("want the file's day 2026-12-02, not the deploy time on an evidence line: %+v", p)
 	}
-	if p := r.Passes["91112"]; p.First != "2026-12-02" || r.ByFileTime != 1 {
-		t.Fatalf("a file with no date is dated by its time and noted: %+v, by file time %d", p, r.ByFileTime)
+	if p := r.Passes["91112"]; p.First != "2026-11-29" {
+		t.Fatalf("want the date on the summary line, 2026-11-29: %+v", p)
 	}
-	if out := report(t, home); !strings.Contains(out, "ticket passes dated by file time (no date in the file): 1") {
-		t.Fatalf("missing file-time note:\n%s", out)
+}
+
+// Follow-up P2-3: a file that vanishes while the folder is read is skipped and noted; the rest is still read.
+func TestAFileThatVanishesMidWalkIsSkippedAndNoted(t *testing.T) {
+	_, home := testutil.Temp(t)
+	gone := filepath.Join(home, "runs", "a-ticketcheck.log")
+	testutil.Write(t, gone, "ticket-check 93301: 9 of 9 checks passed\n")
+	testutil.Write(t, filepath.Join(home, "runs", "b-ticketcheck.log"), "ticket-check 93302: 9 of 9 checks passed\n")
+	beforeRead = func(p string) {
+		if p == gone {
+			os.Remove(p)
+		}
+	}
+	t.Cleanup(func() { beforeRead = func(string) {} })
+	r, err := Count(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, has := r.Passes["93302"]; !has || r.Vanished != 1 {
+		t.Fatalf("want 93302 read and one vanished file: passes %v, vanished %d", r.Passes, r.Vanished)
+	}
+	testutil.Write(t, gone, "ticket-check 93301: 9 of 9 checks passed\n") // the report reads again
+	if out := report(t, home); !strings.Contains(out, "files gone while read, skipped: 1") {
+		t.Fatalf("missing vanished note:\n%s", out)
 	}
 }
 
@@ -438,18 +510,23 @@ func TestAMissingSourceSaysNA(t *testing.T) {
 	out := report(t, home)
 	for _, w := range []string{"checked results (all weeks): n/a: no bus dir " + filepath.Join(home, "bus"),
 		"escapes: n/a: no " + filepath.Join(home, "state", "escapes.tsv"),
-		"run logs: n/a: no runs dir " + filepath.Join(home, "runs")} {
+		"run logs: n/a: no runs dir " + filepath.Join(home, "runs"),
+		"ticket files: n/a: no " + filepath.Join(home, "state", "tickets"),
+		"transcripts: n/a: no " + filepath.Join(home, "state", "playbook", "run")} {
 		if !strings.Contains(out, w) {
 			t.Errorf("want %q in:\n%s", w, out)
 		}
 	}
 	testutil.Write(t, filepath.Join(home, "bus", "acme.log"), "")
 	testutil.Write(t, filepath.Join(home, "state", "escapes.tsv"), "date\tticket\n")
-	if err := os.MkdirAll(filepath.Join(home, "runs"), 0o700); err != nil {
-		t.Fatal(err)
+	for _, d := range []string{"runs", filepath.Join("state", "tickets"), filepath.Join("state", "playbook", "run")} {
+		if err := os.MkdirAll(filepath.Join(home, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	out = report(t, home)
-	if strings.Contains(out, "n/a: no bus dir") || strings.Contains(out, "escapes: n/a") || strings.Contains(out, "run logs: n/a") || !strings.Contains(out, "checked results (all weeks): 0 (") ||
+	if strings.Contains(out, "n/a: no bus dir") || strings.Contains(out, "escapes: n/a") || strings.Contains(out, "run logs: n/a") ||
+		strings.Contains(out, "ticket files: n/a") || strings.Contains(out, "transcripts: n/a") || !strings.Contains(out, "checked results (all weeks): 0 (") ||
 		!strings.Contains(out, "escapes: 0") {
 		t.Fatalf("existing empty sources are 0, not n/a:\n%s", out)
 	}
