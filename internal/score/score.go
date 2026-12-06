@@ -7,8 +7,8 @@
 //   - team-qa: a VERIFIED line sent by a role with "qa" in its name; any other sender's VERIFIED is a self or peer
 //     check and is left out (counted as Self);
 //   - ticket:  the first full pass of ticket-check per ticket (its summary line "ticket-check <id>: N of N checks
-//     passed") on a bus line other than a DONE or in a tool output file, unless a counted VERIFIED line already names
-//     the ticket;
+//     passed") in tool output (see passes) or on a bus line other than a DONE, unless a counted VERIFIED line
+//     already names the ticket;
 //   - gate:    the first non-DONE line naming a passed batch gate per gate sha ("gate <sha8> … n/0/m" with no FAIL),
 //     unless a counted VERIFIED line already names the sha.
 //
@@ -59,13 +59,16 @@ type Escape struct{ Date, Project, Ticket string }
 type Pass struct{ First, Last, Project string }
 
 type Result struct {
-	Checks  []Check
-	Dones   []Done
-	Asks    []Ask
-	Escapes []Escape
-	Self    int             // VERIFIED lines left out as self checks
-	Skipped int             // dated bus lines that do not fit the bus grammar (store.ParseLine), so not read
-	Passes  map[string]Pass // by ticket
+	Checks     []Check
+	Dones      []Done
+	Asks       []Ask
+	Escapes    []Escape
+	Self       int               // VERIFIED lines left out as self checks
+	Skipped    int               // dated bus lines that do not fit the bus grammar (store.ParseLine), so not read
+	Passes     map[string]Pass   // by ticket
+	ByFileTime int               // file passes dated by the file's modified time: the file holds no date before the pass
+	BadEscapes int               // escapes.tsv rows whose date does not parse, not counted
+	Missing    map[string]string // source -> "no <path>" for a source that does not exist (bus, escapes, runs, queue)
 }
 
 // line is one dated bus line; raw is the line as written.
@@ -83,6 +86,7 @@ var (
 	passRe  = regexp.MustCompile(`ticket-check ([0-9]{5,6}[a-z-]*): ([0-9]+) of ([0-9]+) checks passed`)
 	tsRe    = regexp.MustCompile(`"timestamp":"(20[0-9T:.+Z-]+)"`)
 	datedRe = regexp.MustCompile(`^20[0-9]{2}-[0-9]{2}-[0-9]{2}T`)
+	dayRe   = regexp.MustCompile(`20[0-9]{2}-[0-9]{2}-[0-9]{2}`)
 )
 
 func init() {
@@ -187,11 +191,13 @@ func readBus(home string) (lines []line, raw map[string][]string, skipped int, e
 	return lines, raw, skipped, nil
 }
 
-// passes finds every full ticket-check pass: on the bus (the line's day), in files under bus/notes, runs and
-// state/tickets (the file's modified day) and in the session transcripts the playbook keeps under state/playbook/run
-// (the line's "timestamp" day). ticket-check writes no file of its own, so these are where its summary line lands.
-func passes(home string, lines []line) (map[string]Pass, error) {
-	ps := map[string]Pass{}
+// passes finds every full ticket-check pass in tool output only: on bus lines other than a DONE (the line's day), in
+// the run logs under runs and the ticket-check*.txt files under state/tickets (the last date in the file before the
+// summary line; with none, the file's modified day, counted in byFileTime), and in the tool_result lines of the session
+// transcripts the playbook keeps under state/playbook/run (the line's "timestamp" day). bus/notes (a long DONE's whole
+// text) and other state/tickets files (handovers, ready-for-qa notes) are a builder's own words and never count.
+func passes(home string, lines []line) (ps map[string]Pass, byFileTime int, err error) {
+	ps = map[string]Pass{}
 	add := func(ticket, day string) {
 		p, ok := ps[ticket]
 		if !ok || day < p.First {
@@ -230,24 +236,48 @@ func passes(home string, lines []line) (map[string]Pass, error) {
 		}
 		return err
 	}
-	for _, dir := range []string{filepath.Join("bus", "notes"), "runs", filepath.Join("state", "tickets")} {
-		err := walk(filepath.Join(home, dir), func(path string, d fs.DirEntry) error {
-			b, err := os.ReadFile(path)
-			if err != nil || !bytes.Contains(b, key) {
-				return err
-			}
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			scan(string(b), info.ModTime().Local().Format("2006-01-02"))
-			return nil
-		})
-		if err != nil {
-			return nil, err
+	scanFile := func(path string, d fs.DirEntry) error {
+		b, err := os.ReadFile(path)
+		if err != nil || !bytes.Contains(b, key) {
+			return err
 		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		s := string(b)
+		for _, m := range passRe.FindAllStringSubmatchIndex(s, -1) {
+			if s[m[4]:m[5]] != s[m[6]:m[7]] {
+				continue
+			}
+			day := ""
+			for _, d := range dayRe.FindAllString(s[:m[0]], -1) {
+				if _, err := time.Parse("2006-01-02", d); err == nil {
+					day = d
+				}
+			}
+			if day == "" {
+				day = info.ModTime().Local().Format("2006-01-02")
+				byFileTime++
+			}
+			add(s[m[2]:m[3]], day)
+		}
+		return nil
 	}
-	err := walk(filepath.Join(home, "state", "playbook", "run"), func(path string, _ fs.DirEntry) error {
+	if err := walk(filepath.Join(home, "runs"), scanFile); err != nil {
+		return nil, 0, err
+	}
+	err = walk(filepath.Join(home, "state", "tickets"), func(path string, d fs.DirEntry) error {
+		if ok, _ := filepath.Match("ticket-check*.txt", d.Name()); !ok {
+			return nil
+		}
+		return scanFile(path, d)
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	toolResult := []byte(`"type":"tool_result"`)
+	err = walk(filepath.Join(home, "state", "playbook", "run"), func(path string, _ fs.DirEntry) error {
 		f, err := os.Open(path)
 		if err != nil {
 			return err
@@ -256,7 +286,7 @@ func passes(home string, lines []line) (map[string]Pass, error) {
 		r := bufio.NewReaderSize(f, 1<<20)
 		for {
 			b, err := r.ReadBytes('\n')
-			if bytes.Contains(b, key) {
+			if bytes.Contains(b, key) && bytes.Contains(b, toolResult) { // tool output, not the session's own text
 				// the transcript's time is UTC; the day is the local one, as every other day here
 				if m := tsRe.FindSubmatch(b); m != nil {
 					if at, err := time.Parse(time.RFC3339, string(m[1])); err == nil {
@@ -272,7 +302,7 @@ func passes(home string, lines []line) (map[string]Pass, error) {
 			}
 		}
 	})
-	return ps, err
+	return ps, byFileTime, err
 }
 
 // ticketProject files a ticket under the bus log that names it on the most lines; crius.log (Crius's own bus, which
@@ -308,7 +338,7 @@ func Count(home string) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	ps, err := passes(home, lines)
+	ps, byFileTime, err := passes(home, lines)
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +347,20 @@ func Count(home string) (*Result, error) {
 		ps[t] = p
 	}
 	r := classify(lines, ps)
-	r.Passes, r.Skipped = ps, skipped
+	r.Passes, r.Skipped, r.ByFileTime = ps, skipped, byFileTime
+	r.Missing = map[string]string{}
+	for _, src := range []struct{ key, what, path string }{
+		{"bus", "bus dir ", filepath.Join(home, "bus")},
+		{"runs", "runs dir ", filepath.Join(home, "runs")},
+		{"escapes", "", filepath.Join(home, "state", "escapes.tsv")},
+		{"queue", "", filepath.Join(home, "state", "owner-queue.jsonl")},
+	} {
+		if _, err := os.Stat(src.path); errors.Is(err, fs.ErrNotExist) {
+			r.Missing[src.key] = "no " + src.what + src.path
+		} else if err != nil {
+			return nil, err
+		}
+	}
 
 	for _, l := range lines {
 		if l.typ == "NEED-OWNER" {
@@ -448,11 +491,16 @@ func escapes(home string, raw map[string][]string, r *Result) error {
 		if len(f) < 2 || f[0] == "date" || strings.TrimSpace(s) == "" {
 			continue
 		}
-		p := "?"
-		if strings.TrimSpace(f[1]) != "" {
-			p = ticketProject(raw, f[1])
+		day, ticket := strings.TrimSpace(f[0]), strings.TrimSpace(f[1])
+		if _, err := time.Parse("2006-01-02", day); err != nil {
+			r.BadEscapes++
+			continue
 		}
-		r.Escapes = append(r.Escapes, Escape{f[0], p, f[1]})
+		p := "?"
+		if ticket != "" {
+			p = ticketProject(raw, ticket)
+		}
+		r.Escapes = append(r.Escapes, Escape{day, p, ticket})
 	}
 	return nil
 }

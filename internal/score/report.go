@@ -39,6 +39,10 @@ type Totals struct {
 	Share        float64        `json:"checked_share_pct"`
 	OwnerAsks    int            `json:"owner_asks"`
 	Escapes      int            `json:"escapes"`
+	// Missing is source -> "no <path>" for a source that does not exist: its counts are n/a, not 0
+	Missing          map[string]string `json:"missing_sources,omitempty"`
+	PassesByFileTime int               `json:"ticket_passes_dated_by_file_time"`
+	BadEscapeRows    int               `json:"escape_rows_with_bad_date"`
 }
 
 // WeekQuota is the Max quota used in an ISO week: each login's highest seven-day % per reset, spread evenly over the
@@ -106,7 +110,8 @@ func Report(home string, o Options, w io.Writer) error {
 }
 
 func totals(r *Result) Totals {
-	t := Totals{Kinds: map[string]int{}, Self: r.Self, Skipped: r.Skipped, OwnerAsks: len(r.Asks), Escapes: len(r.Escapes)}
+	t := Totals{Kinds: map[string]int{}, Self: r.Self, Skipped: r.Skipped, OwnerAsks: len(r.Asks), Escapes: len(r.Escapes),
+		Missing: r.Missing, PassesByFileTime: r.ByFileTime, BadEscapeRows: r.BadEscapes}
 	for _, c := range r.Checks {
 		t.Checks++
 		t.Kinds[c.Kind]++
@@ -280,9 +285,30 @@ func text(w io.Writer, o output, haveDB bool) error {
 	for _, k := range []string{"crius", "team-qa", "ticket", "gate"} {
 		kinds = append(kinds, fmt.Sprintf("%s %d", k, t.Kinds[k]))
 	}
-	fmt.Fprintf(w, "checked results (all weeks): %d (%s); self checks left out: %d\n", t.Checks, strings.Join(kinds, ", "), t.Self)
-	fmt.Fprintf(w, "DONE claims: %d, checked %d (%s)\n", t.Dones, t.CheckedDones, pct(t.CheckedDones, t.Dones))
-	fmt.Fprintf(w, "owner asks: %d; escapes: %d\n", t.OwnerAsks, t.Escapes)
+	if na := t.Missing["bus"]; na != "" {
+		fmt.Fprintf(w, "checked results (all weeks): n/a: %s\n", na)
+		fmt.Fprintf(w, "DONE claims: n/a: %s\n", na)
+	} else {
+		fmt.Fprintf(w, "checked results (all weeks): %d (%s); self checks left out: %d\n", t.Checks, strings.Join(kinds, ", "), t.Self)
+		fmt.Fprintf(w, "DONE claims: %d, checked %d (%s)\n", t.Dones, t.CheckedDones, pct(t.CheckedDones, t.Dones))
+	}
+	asks, esc := fmt.Sprint(t.OwnerAsks), fmt.Sprint(t.Escapes)
+	if t.Missing["bus"] != "" && t.Missing["queue"] != "" {
+		asks = "n/a: " + t.Missing["bus"] + ", " + t.Missing["queue"]
+	}
+	if na := t.Missing["escapes"]; na != "" {
+		esc = "n/a: " + na
+	}
+	fmt.Fprintf(w, "owner asks: %s; escapes: %s\n", asks, esc)
+	if na := t.Missing["runs"]; na != "" {
+		fmt.Fprintf(w, "run logs: n/a: %s (ticket passes there not read)\n", na)
+	}
+	if t.PassesByFileTime > 0 {
+		fmt.Fprintf(w, "ticket passes dated by file time (no date in the file): %d\n", t.PassesByFileTime)
+	}
+	if t.BadEscapeRows > 0 {
+		fmt.Fprintf(w, "escapes.tsv rows with a bad date, not counted: %d\n", t.BadEscapeRows)
+	}
 	fmt.Fprintf(w, "bus lines dated but not in the bus grammar, not read: %d\n", t.Skipped)
 	fmt.Fprintf(w, "tokens: %s\n", o.TokensNote)
 	if o.Unprojected > 0 {

@@ -220,7 +220,7 @@ func TestPassesInFilesAndTranscripts(t *testing.T) {
 	// 23:30Z on 12-02 is 12-03 local east of UTC and 12-02 west of it: the day must be the local one either way
 	at := time.Date(2026, 12, 2, 23, 30, 0, 0, time.UTC)
 	testutil.Write(t, filepath.Join(home, "state", "playbook", "run", "s1.jsonl"),
-		`{"type":"user","timestamp":"`+at.Format(time.RFC3339)+`","text":"ticket-check 92222: 20 of 20 checks passed"}`+"\n")
+		`{"type":"user","timestamp":"`+at.Format(time.RFC3339)+`","content":[{"type":"tool_result","content":"ticket-check 92222: 20 of 20 checks passed"}]}`+"\n")
 	r, err := Count(home)
 	if err != nil {
 		t.Fatal(err)
@@ -363,5 +363,112 @@ insert into quota values ('max','l1',?,70),('max','l1',?,60),('max','l1',?,40)`,
 	}
 	if math.Abs(sum-110) > 1e-9 {
 		t.Fatalf("want 110%% over all weeks (70 for the jittered window, 40 for the one before), got %.2f%%: %+v", sum, wq)
+	}
+}
+
+// report gives crius-score's text for home.
+func report(t *testing.T, home string) string {
+	t.Helper()
+	var b strings.Builder
+	if err := Report(home, Options{}, &b); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+// Re-check P1: a pass counts only from tool output: run logs, ticket-check*.txt files and tool_result transcript lines.
+// A bus note (a long DONE's whole text), a handover and a transcript's own text are a builder's words.
+func TestAPassOnlyCountsFromToolOutput(t *testing.T) {
+	_, home := testutil.Temp(t)
+	testutil.Write(t, filepath.Join(home, "bus", "acme.log"), "2026-12-01T10:00 DONE acme:builder -> acme:lead — ticket 91234 built, see note\n")
+	pass := func(n string) string { return "ticket-check " + n + ": 9 of 9 checks passed\n" }
+	testutil.Write(t, filepath.Join(home, "bus", "notes", "acme-20261201T1000-ab12.txt"), pass("91234"))
+	testutil.Write(t, filepath.Join(home, "state", "tickets", "91234", "handover.md"), pass("91234"))
+	testutil.Write(t, filepath.Join(home, "state", "playbook", "run", "s1.jsonl"),
+		`{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","content":[{"type":"text","text":"`+strings.TrimSpace(pass("91234"))+`"}]}`+"\n"+
+			`{"type":"user","timestamp":"2026-12-01T10:00:00Z","content":[{"type":"tool_result","content":"`+strings.TrimSpace(pass("93001"))+`"}]}`+"\n")
+	testutil.Write(t, filepath.Join(home, "state", "tickets", "93002", "ticket-check.txt"), "2026-12-01T09:00\n"+pass("93002"))
+	r, err := Count(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, has := r.Passes["91234"]; has || checked(r) != 0 {
+		t.Fatalf("a pass in a bus note, a handover or transcript text must not count: passes %v, dones %+v", r.Passes, r.Dones)
+	}
+	if _, has := r.Passes["93001"]; !has {
+		t.Fatalf("a tool_result transcript pass must count: %v", r.Passes)
+	}
+	if _, has := r.Passes["93002"]; !has {
+		t.Fatalf("a ticket-check.txt pass must count: %v", r.Passes)
+	}
+}
+
+// Re-check P2: a pass in a file is dated by the date before it in the file; only with none by the file's time, noted.
+func TestAFilePassIsDatedFromInsideTheFile(t *testing.T) {
+	_, home := testutil.Temp(t)
+	testutil.Write(t, filepath.Join(home, "bus", "acme.log"), "2026-12-01T10:00 INFO acme:lead -> acme:lead — 91111 91112\n")
+	dated := filepath.Join(home, "runs", "acme", "a.log")
+	testutil.Write(t, dated, "run 2026-11-28T09:00:00\nticket-check 91111: 9 of 9 checks passed\n2026-12-04T10:00 later line\n")
+	bare := filepath.Join(home, "runs", "acme", "b.log")
+	testutil.Write(t, bare, "ticket-check 91112: 9 of 9 checks passed\n")
+	day := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
+	for _, p := range []string{dated, bare} {
+		if err := os.Chtimes(p, day, day); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := Count(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := r.Passes["91111"]; p.First != "2026-11-28" {
+		t.Fatalf("want the date before the pass in the file, 2026-11-28: %+v", p)
+	}
+	if p := r.Passes["91112"]; p.First != "2026-12-02" || r.ByFileTime != 1 {
+		t.Fatalf("a file with no date is dated by its time and noted: %+v, by file time %d", p, r.ByFileTime)
+	}
+	if out := report(t, home); !strings.Contains(out, "ticket passes dated by file time (no date in the file): 1") {
+		t.Fatalf("missing file-time note:\n%s", out)
+	}
+}
+
+// Re-check P2: a missing source is n/a, never a 0; an empty one that exists is 0.
+func TestAMissingSourceSaysNA(t *testing.T) {
+	_, home := testutil.Temp(t)
+	out := report(t, home)
+	for _, w := range []string{"checked results (all weeks): n/a: no bus dir " + filepath.Join(home, "bus"),
+		"escapes: n/a: no " + filepath.Join(home, "state", "escapes.tsv"),
+		"run logs: n/a: no runs dir " + filepath.Join(home, "runs")} {
+		if !strings.Contains(out, w) {
+			t.Errorf("want %q in:\n%s", w, out)
+		}
+	}
+	testutil.Write(t, filepath.Join(home, "bus", "acme.log"), "")
+	testutil.Write(t, filepath.Join(home, "state", "escapes.tsv"), "date\tticket\n")
+	if err := os.MkdirAll(filepath.Join(home, "runs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out = report(t, home)
+	if strings.Contains(out, "n/a: no bus dir") || strings.Contains(out, "escapes: n/a") || strings.Contains(out, "run logs: n/a") || !strings.Contains(out, "checked results (all weeks): 0 (") ||
+		!strings.Contains(out, "escapes: 0") {
+		t.Fatalf("existing empty sources are 0, not n/a:\n%s", out)
+	}
+}
+
+// Re-check P3: escapes.tsv ticket fields are trimmed; a row with a bad date is skipped and noted.
+func TestEscapeRowsAreTrimmedAndBadDatesNoted(t *testing.T) {
+	_, home := testutil.Temp(t)
+	testutil.Write(t, filepath.Join(home, "bus", "acme.log"), "2026-11-30T10:00 INFO acme:lead -> crius:lead — 91234\n")
+	testutil.Write(t, filepath.Join(home, "state", "escapes.tsv"),
+		"date\tticket\tpr\n2026-12-02\t 91234 \t1\nyesterday\t91234\t1\n")
+	r, err := Count(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Escapes) != 1 || r.Escapes[0].Project != "acme" || r.Escapes[0].Ticket != "91234" || r.BadEscapes != 1 {
+		t.Fatalf("want one trimmed escape under acme and one bad row: %+v, bad %d", r.Escapes, r.BadEscapes)
+	}
+	if out := report(t, home); !strings.Contains(out, "escapes.tsv rows with a bad date, not counted: 1") {
+		t.Fatalf("missing bad-row note:\n%s", out)
 	}
 }
