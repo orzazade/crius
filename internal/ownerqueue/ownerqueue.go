@@ -8,8 +8,13 @@
 // tag further on is a quote and answers nothing), also a GOAL row its lead withdrew; a NEED-OWNER line with the tag is the row Crius already added. Lines
 // dated before the queue's start (init) are history.
 //
-// A NEED-OWNER text may carry its parts as "why: …", "unblocks: …" and "options: A | B"; the rest is what to do, and
-// its first clause the title.
+// A NEED-OWNER text may carry its parts as "why: …", "unblocks: …" (or "blocks: …") and "options: A | B"; the rest is
+// what to do, and its first clause the title.
+//
+// The asker clears its own row: a DONE or INFO line from the row's project whose text opens with "[queue qN]" closes qN
+// as withdrawn, its text the reason. A NEED-OWNER or GOAL ask the owner answered before (same project, same question
+// after norm) opens no row: it is kept as a Repeat and Crius posts the earlier answer to the asker (tell). Card marks a
+// row a Crius T3 session showed as a card, so none is asked twice.
 //
 // Every read and write holds an OS lock (home/state/owner-queue.lock) and replaces the file whole, so a pane, the CLI
 // and Crius never lose each other's rows.
@@ -34,12 +39,15 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/orzazade/crius/internal/store"
 )
 
 const (
 	Open      = "open"
 	Answered  = "answered"
-	Withdrawn = "withdrawn" // a GOAL row whose lead no longer asks it: no owner decision
+	Withdrawn = "withdrawn" // a GOAL row whose lead no longer asks it, or a row its asker cleared: no owner decision
+	Repeat    = "repeat"    // a question the owner answered already: never opened, the asker was told the answer
 	stamp     = "2006-01-02T15:04"
 )
 
@@ -47,7 +55,7 @@ var (
 	tagRe = regexp.MustCompile(`\[queue (q\d+)\]`)
 	// "[- ]2026-10-30T13:40 TYPE sender -> to — text": an optional list mark and date (T or space), then HH:MM.
 	headRe = regexp.MustCompile(`^(?:[-*] )?(?:(\d{4}-\d\d-\d\d)[T ])?(\d\d:\d\d)(Z?) ([A-Z][A-Z-]*) (\S+)(?: (?:->|→) ([^—]*?))?(?: — (.*))?$`)
-	partRe = regexp.MustCompile(`(?i)(?:^|[\s.;,])(why|unblocks|options):\s*`)
+	partRe = regexp.MustCompile(`(?i)(?:^|[\s.;,])(why|unblocks|blocks|options):\s*`)
 	// Crius's own senders: a line from them may answer a row.
 	crius      = map[string]bool{"crius": true, "crius:lead": true}
 	answerType = map[string]bool{"DECISION": true, "INFO": true, "OWNER": true, "ANSWER": true}
@@ -77,6 +85,9 @@ type Row struct {
 	Line       string   `json:"line,omitempty"`
 	Goal       string   `json:"goal,omitempty"`
 	Screen     string   `json:"screen,omitempty"`
+	RepeatOf   string   `json:"repeatOf,omitempty"` // a Repeat row: the answered row it asks again
+	Told       string   `json:"told,omitempty"`     // a Repeat row: when the earlier answer was posted to the asker
+	Carded     string   `json:"carded,omitempty"`   // when a Crius T3 session showed the row as a card (Card)
 }
 
 // GoalNeed is what one lead's GOAL block asks of the owner ("Needs owner:", RULES 3.1) that the bus has not answered;
@@ -103,7 +114,7 @@ const noLongerAsked = "the GOAL block no longer asks this"
 // gap, P1): held names each, and the row opens once the lead writes its block again.
 func SyncGoals(home string, now time.Time, read func() ([]GoalNeed, error)) (held []string, err error) {
 	err = locked(home, func() error {
-		q, err := syncLocked(home)
+		q, err := syncLocked(home, now)
 		if err != nil {
 			return err
 		}
@@ -118,7 +129,7 @@ func SyncGoals(home string, now time.Time, read func() ([]GoalNeed, error)) (hel
 		changed := false
 		// a lead's text already on show (open), or answered at a time (an answer covers the ask until the lead writes
 		// its block again)
-		open, answered := map[[2]string]bool{}, map[[2]string]string{}
+		open, answered, repeated := map[[2]string]bool{}, map[[2]string]string{}, map[[2]string]bool{}
 		for i := range q.Rows {
 			r := &q.Rows[i]
 			if r.Goal == "" {
@@ -134,11 +145,13 @@ func SyncGoals(home string, now time.Time, read func() ([]GoalNeed, error)) (hel
 				open[k] = true
 			case Answered:
 				answered[k] = max(answered[k], r.AnsweredAt)
+			case Repeat:
+				repeated[k] = true // the lead was told the answer once; a rewrite of its block tells it no more
 			}
 		}
 		for _, n := range needs {
 			k := [2]string{n.Lead, n.Text}
-			if n.Text == "" || n.Unread != "" || open[k] || answered[k] >= n.Stamp {
+			if n.Text == "" || n.Unread != "" || open[k] || answered[k] >= n.Stamp || repeated[k] {
 				continue
 			}
 			if by := shown(q, from(n.Lead), n.Stamp); by != "" {
@@ -158,13 +171,17 @@ func SyncGoals(home string, now time.Time, read func() ([]GoalNeed, error)) (hel
 			}
 			r.Asked, r.AskedAt = askedOn(q, n.Lead)
 			r.Carried = r.Asked != ""
+			markRepeat(q, &r) // asked again after the owner answered it: the lead is told the answer
 			q.Rows = append(q.Rows, r)
 			changed = true
 		}
 		if !changed {
 			return nil
 		}
-		return save(home, q)
+		if err := save(home, q); err != nil {
+			return err
+		}
+		return tell(home, now, q)
 	})
 	return held, err
 }
@@ -184,7 +201,7 @@ type ScreenAsk struct {
 // 2bca850, P1). Crius's own team asks Crius, not the owner. held names each ask held back; it is also kept for list.
 func SyncScreens(home string, now time.Time, asks []ScreenAsk) (held []string, err error) {
 	err = locked(home, func() error {
-		q, err := syncLocked(home)
+		q, err := syncLocked(home, now)
 		if err != nil {
 			return err
 		}
@@ -204,6 +221,7 @@ func SyncScreens(home string, now time.Time, asks []ScreenAsk) (held []string, e
 				// the owner's "You asked …" was about the old words (review round 2 of 2bca850, P3-3)
 				q.Rows[i].Title, q.Rows[i].Do, q.Rows[i].Line = title, a.Text, a.Key
 				q.Rows[i].Asked, q.Rows[i].AskedAt, q.Rows[i].Carried = "", "", false
+				q.Rows[i].Carded = "" // new words: a new card
 				changed = true
 				continue
 			}
@@ -468,7 +486,7 @@ func Init(home, since string) error {
 func List(home string, now time.Time) (*Queue, error) {
 	var q *Queue
 	err := locked(home, func() (err error) {
-		q, err = syncLocked(home)
+		q, err = syncLocked(home, now)
 		return err
 	})
 	return q, err
@@ -481,7 +499,7 @@ func Add(home string, now time.Time, r Row) (string, error) {
 	}
 	var id string
 	err := locked(home, func() error {
-		q, err := syncLocked(home)
+		q, err := syncLocked(home, now)
 		if err != nil {
 			return err
 		}
@@ -500,7 +518,7 @@ func Answer(home string, now time.Time, id, text, by string) error {
 		return errors.New("an answer needs text")
 	}
 	return locked(home, func() error {
-		q, err := syncLocked(home)
+		q, err := syncLocked(home, now)
 		if err != nil {
 			return err
 		}
@@ -573,7 +591,7 @@ func next(q *Queue) string {
 
 // syncLocked reads the rows and every bus log's new whole lines: first every new NEED-OWNER row, then every answer,
 // so an answer on one log finds a row from another log of the same read.
-func syncLocked(home string) (*Queue, error) {
+func syncLocked(home string, now time.Time) (*Queue, error) {
 	rowsPath, curPath, _ := paths(home)
 	var cur syncState
 	b, err := os.ReadFile(curPath)
@@ -613,6 +631,8 @@ func syncLocked(home string) (*Queue, error) {
 	}
 	type answerLine struct{ id, text, at, by string }
 	var answers []answerLine
+	var clears []answerLine // an asker clearing its own row
+	added := len(q.Rows)    // rows from here on are new in this read
 	changed := false
 	for _, l := range logs {
 		name := filepath.Base(l)
@@ -655,6 +675,12 @@ func syncLocked(home string) (*Queue, error) {
 					rest = typ
 				}
 				answers = append(answers, answerLine{tag[1], rest, at, sender})
+			case tag != nil && strings.HasPrefix(text, tag[0]) && !crius[sender] && (typ == "DONE" || typ == "INFO"):
+				// the asker clears its own blocker ("[queue q156] no longer holds: …"); a tagged update ("[queue q115]
+				// round 2 at …") or a reply to the owner's question clears nothing
+				if rest := strings.TrimLeft(text[len(tag[0]):], " :·—-"); clearRe.MatchString(rest) {
+					clears = append(clears, answerLine{tag[1], rest, at, sender})
+				}
 			}
 		}
 	}
@@ -674,13 +700,181 @@ func syncLocked(home string) (*Queue, error) {
 			}
 		}
 	}
-	if !changed {
-		return q, nil
+	for _, c := range clears {
+		for i := range q.Rows {
+			if r := &q.Rows[i]; r.ID == c.id && r.State == Open && r.From == from(c.by) {
+				if c.text == "" {
+					c.text = "cleared by its asker"
+				}
+				r.State, r.Answer, r.AnsweredAt, r.AnsweredBy = Withdrawn, c.text, c.at, c.by
+				changed = true
+			}
+		}
 	}
-	if err := save(home, q); err != nil {
-		return nil, err
+	// a bus row of this read that asks what the owner answered before is a repeat, not a new row
+	for i := added; i < len(q.Rows); i++ {
+		if r := &q.Rows[i]; r.State == Open && markRepeat(q, r) {
+			changed = true
+		}
 	}
-	return q, writeJSON(curPath, cur)
+	if changed {
+		if err := save(home, q); err != nil {
+			return nil, err
+		}
+		if err := writeJSON(curPath, cur); err != nil {
+			return nil, err
+		}
+	}
+	return q, tell(home, now, q)
+}
+
+// markRepeat makes r a Repeat of the newest row of its asker that the owner answered (byOwner: a row Crius closed
+// itself, such as "settled: duplicate", decided nothing), at or before r opened, with the
+// same question (norm); false when there is none.
+func markRepeat(q *Queue, r *Row) bool {
+	k := norm(question(*r))
+	if k == "" || r.Opened == "" {
+		return false
+	}
+	var o *Row
+	for i := range q.Rows {
+		c := &q.Rows[i]
+		if c.ID == r.ID || c.State != Answered || !byOwner(*c) || c.From != r.From || c.AnsweredAt == "" || c.AnsweredAt > r.Opened ||
+			norm(question(*c)) != k {
+			continue
+		}
+		if o == nil || c.AnsweredAt >= o.AnsweredAt {
+			o = c
+		}
+	}
+	if o == nil {
+		return false
+	}
+	r.State, r.RepeatOf, r.Answer, r.AnsweredAt, r.AnsweredBy = Repeat, o.ID, o.Answer, o.AnsweredAt, o.AnsweredBy
+	return true
+}
+
+// question is what a row asks: its Do, else its title.
+func question(r Row) string {
+	if r.Do != "" {
+		return r.Do
+	}
+	return r.Title
+}
+
+var (
+	normDateRe = regexp.MustCompile(`\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d)?Z?)?|\b\d\d-\d\d\b|\b\d{1,2}:\d\d\b`)
+	// clearRe opens the text of an asker's tagged line that clears its row (the asker's own words on the live bus:
+	// "[queue q156] no longer holds: …")
+	clearRe = regexp.MustCompile(`(?i)^(?:no longer (?:holds|needed|blocks|blocked|asks?)|not needed|unblocked|resolved|withdraw(?:n|s)?|cancel(?:led|s)?)\b`)
+)
+
+// norm is a question as two asks are compared: lower case, dates, times and a "[queue qN]" tag out, punctuation as
+// space, spaces collapsed. Commit shas, ticket and PR numbers and labels such as "Q1" stay: they name what is asked (an
+// approval of one sha is no approval of another). Two asks are the same only when this text is equal.
+func norm(s string) string {
+	s = normDateRe.ReplaceAllString(tagRe.ReplaceAllString(strings.ToLower(s), " "), " ")
+	return strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return r
+		}
+		return ' '
+	}, s)), " ")
+}
+
+// tell posts the earlier answer of every Repeat row not told yet to its asker, on the log it asked on (a GOAL repeat:
+// the lead's project log), as a Crius ANSWER line whose "[queue qN]" tag is not at the start, so it answers no row.
+// Each row is saved as told right after its line is written, so a later failure never posts it twice. A post the bus
+// refuses is final: Told says "not told: …" (a log that is a copy of another machine's bus gets it on crius.log instead)
+// and list shows it, so one row never stops every read. Any other failure is an error, tried again on the next read.
+func tell(home string, now time.Time, q *Queue) error {
+	for i := range q.Rows {
+		r := &q.Rows[i]
+		if r.State != Repeat || r.Told != "" {
+			continue
+		}
+		to, log := r.Goal, ""
+		if r.Log != "" {
+			if m := headRe.FindStringSubmatch(strings.TrimSuffix(r.Line, "\r")); m != nil {
+				to = m[5]
+			}
+			log = strings.TrimSuffix(r.Log, ".log")
+		} else {
+			log, _, _ = strings.Cut(to, ":")
+		}
+		head := "Repeat of [queue " + r.RepeatOf + "], answered " + r.AnsweredAt + ": "
+		tail := " (not opened again; recorded as " + r.ID + ")"
+		ans := strings.Map(func(c rune) rune {
+			if unicode.IsControl(c) {
+				return ' '
+			}
+			return c
+		}, r.Answer)
+		if room := store.MaxLen - utf8.RuneCountInString(head+tail); utf8.RuneCountInString(ans) > room {
+			ans = string([]rune(ans)[:room-1]) + "…"
+		}
+		line, err := store.FormatLine("ANSWER", "crius", "lead", head+ans+tail, to, now)
+		told := localStamp(now)
+		if err == nil {
+			err = store.AppendLine(home, log, line)
+		}
+		if errors.Is(err, store.ErrRemoteCopy) && log != "crius" {
+			// the asker's log is a copy of another machine's bus: Crius's own bus has it, for Crius to relay
+			if err = store.AppendLine(home, "crius", line); err == nil {
+				told += " on crius.log (" + log + ".log is a remote copy)"
+			}
+		}
+		var refused *store.Refused
+		switch {
+		case err == nil:
+			r.Told = told
+		case errors.As(err, &refused):
+			r.Told = "not told: " + err.Error()
+		default:
+			return fmt.Errorf("telling %s the answer of %s: %w", to, r.RepeatOf, err)
+		}
+		if err := save(home, q); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Repeats counts the questions refused because the owner answered them already (crius-score: no question asked twice).
+func (q *Queue) Repeats() int {
+	n := 0
+	for _, r := range q.Rows {
+		if r.State == Repeat {
+			n++
+		}
+	}
+	return n
+}
+
+// Card marks row id as shown to the owner as a card by a Crius T3 session, so it is never carded twice. A row carded
+// already is left as it is and prev says when it was; a row not open is refused.
+func Card(home string, now time.Time, id string) (prev string, err error) {
+	err = locked(home, func() error {
+		q, err := syncLocked(home, now)
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(q.Rows, func(r Row) bool { return r.ID == id })
+		if i < 0 {
+			return fmt.Errorf("no row %s", id)
+		}
+		r := &q.Rows[i]
+		if r.Carded != "" {
+			prev = r.Carded
+			return nil
+		}
+		if r.State != Open {
+			return fmt.Errorf("%s is %s, not open: no card", id, r.State)
+		}
+		r.Carded = localStamp(now)
+		return save(home, q)
+	})
+	return prev, err
 }
 
 // readNew reads the whole lines l gained after c; a line still being written waits for its newline.
@@ -737,7 +931,7 @@ func parse(text string) Row {
 		switch strings.ToLower(text[l[2]:l[3]]) {
 		case "why":
 			r.Why = v
-		case "unblocks":
+		case "unblocks", "blocks":
 			r.Unblocks = v
 		case "options":
 			for _, o := range strings.Split(strings.TrimRight(v, "."), "|") {

@@ -48,6 +48,34 @@ and `/waiting` carries everything (the status line keeps the count).
 Empty: a box (round border, the box colour) with `✓ Nothing waits on you.` (in the ok colour) and, dim, "Crius adds a row here when a lead
 needs your call."
 
+## Rows that close themselves, repeats, and T3 cards (B6)
+
+- **What a row blocks**: a NEED-OWNER text names it with `unblocks: …` or `blocks: …` (both fill `unblocks`), shown
+  as the Unblocks line and in the JSON.
+- **The asker clears it**: a DONE or INFO line from the row's own project whose text opens with `[queue qN]` and then
+  a clearing phrase (`no longer holds|needed|blocks|blocked|asks`, `not needed`, `unblocked`, `resolved`, `withdrawn`,
+  `cancelled`) closes row qN as `withdrawn`, its text the reason (`INFO quotes:m1 -> crius — [queue q156] no longer
+  holds: …`). A tagged update or reply (`[queue q115] round 2 at …`), a tag further on, or one from another project
+  closes nothing. A GOAL row is withdrawn when the block no longer asks it.
+- **Asked again after an answer**: a NEED-OWNER or GOAL ask whose question (its Do, else its title) equals, after
+  normalizing (lower case, dates, times and `[queue qN]` tags out, punctuation as space; commit shas, ticket numbers
+  and labels such as Q1 stay), a row of the same project the owner answered before (`answeredBy` owner, or a Crius
+  relay `owner: …`) opens no row. It is kept as state `repeat` with `repeatOf` and the earlier answer, and Crius posts
+  the answer to the asker on the log it asked on: `ANSWER crius:lead -> <asker> — Repeat of [queue qN], answered
+  <time>: <answer> (not opened again; recorded as qM)`; a log that is a copy of another machine's bus gets it on
+  crius.log, for Crius to relay. A post the bus refuses is recorded as `told: "not told: …"` and listed under
+  `untold`; it never stops the queue. A GOAL lead is told once per ask, however often it rewrites its block.
+  `list --json` gives `repeats`, the all-time count (crius-score: no question asked twice). A row Crius closed itself
+  (`settled: duplicate`) decided nothing and makes no repeat.
+- **Cards in T3**: one Crius session in T3 runs `crius-queue cards --json`: the open rows not carded yet, each
+  `{id, question, header, options: [{label, description}], unblocks, answer}`. `question` stands alone (who asks,
+  what, what it unblocks), `header` is the project cut to 12 runes, `options` are 2 to 4 with one saying
+  "recommended" or "my pick" first; a row with fewer than 2 gets `Done` and `Not now`. The session calls
+  AskUserQuestion with those fields, then `crius-queue carded <id>` so no card is asked twice (a second `carded`
+  changes nothing and says when it was carded). It records the pick with `crius-queue answer <id> <label or text>`;
+  `Not now` records nothing, so the row stays open. The asking worker parks its item and moves on; the answer reaches
+  it as the `[queue qN]` line.
+
 ## Colours (the mockup's tokens, drawn as raw colours)
 
 | Token | Hex | Used for |

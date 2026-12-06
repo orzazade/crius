@@ -114,7 +114,8 @@ func TestOnlyNeedOwnerLinesFromTheStartOn(t *testing.T) {
 	}
 }
 
-// A Crius DECISION/INFO/OWNER line tagged [queue qN] answers that row; one from a lead, or untagged, does not.
+// A Crius DECISION/INFO/OWNER line tagged [queue qN] answers that row; one from a lead, or untagged, does not. (A lead's
+// own DONE/INFO tag withdraws its row: TestTheAskersTagClosesItsRowAsWithdrawn.)
 func TestACriusLineTaggedWithTheRowAnswersIt(t *testing.T) {
 	h := home(t, map[string]string{"falcon.log": "2026-10-30T10:00 NEED-OWNER falcon:lead -> crius — k3s change OK?\n2026-10-30T10:01 NEED-OWNER falcon:lead -> crius — second\n"})
 	if err := Init(h, "2026-10-30T00:00"); err != nil {
@@ -124,7 +125,7 @@ func TestACriusLineTaggedWithTheRowAnswersIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	appendTo(t, h, "falcon.log", strings.Join([]string{
-		"2026-10-30T10:05 INFO falcon:lead -> crius:lead — [queue q2] a lead cannot close it",
+		"2026-10-30T10:05 DECISION falcon:lead -> crius:lead — [queue q2] a lead cannot answer it",
 		"2026-10-30T10:06 DECISION crius:lead -> falcon:lead — owner said yes, untagged",
 		"2026-10-30T10:07 DECISION crius:lead -> falcon:lead — [queue q1] Yes, apply it",
 		"",

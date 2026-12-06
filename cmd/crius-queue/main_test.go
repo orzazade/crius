@@ -304,7 +304,7 @@ func TestAGoalAskTheQueueShowsOrTheOwnerAnsweredIsHeld(t *testing.T) {
 }
 
 // Review round 2 of the queue gap, P2s: an owner answer covers a GOAL ask only until the lead writes its block again
-// (the same text asked again later opens a row), and a Crius relay "[queue qN] …" for a row its lead just withdrew is
+// (the same text asked again later is a repeat, B6), and a Crius relay "[queue qN] …" for a row its lead just withdrew is
 // recorded on that row, never dropped.
 func TestAGoalAskAgainOpensAndAnAnswerToAWithdrawnRowIsKept(t *testing.T) {
 	h := setup(t, "")
@@ -325,17 +325,32 @@ func TestAGoalAskAgainOpensAndAnAnswerToAWithdrawnRowIsKept(t *testing.T) {
 	goal("2026-10-30 14:10", "nothing")
 	cli(t, h, "list")
 	goal("2026-10-30 14:30", "approve the k3s deploy")
-	if out := cli(t, h, "list"); !strings.Contains(out, "Waiting on you (1), oldest first\n1 approve the k3s deploy · falcon · 0m · q2\n") {
-		t.Errorf("the same ask in a block written after the answer opens no row:\n%s", out)
+	// B6: the same ask after the owner answered it is a repeat: no row opens, the lead is told the answer
+	if out := cli(t, h, "list"); !strings.Contains(out, "Nothing waits on you") {
+		t.Errorf("the same ask in a block written after the answer opened a row:\n%s", out)
 	}
-	goal("2026-10-30 14:40", "approve the k3s deploy; the DNS change")
-	cli(t, h, "list") // q2 withdrawn, q3 opens
-	if err := os.WriteFile(filepath.Join(h, "bus", "crius.log"), []byte("2026-10-30T14:50 DECISION crius:lead -> falcon:lead — [queue q2] owner: go\n"), 0o644); err != nil {
+	if got := rows(t, h)["q2"]; got != "repeat yes" {
+		t.Errorf("q2: want a repeat with the answer yes, got %q", got)
+	}
+	if b, err := os.ReadFile(filepath.Join(h, "bus", "falcon.log")); err != nil || !strings.Contains(string(b), "ANSWER crius:lead -> falcon:lead — Repeat of [queue q1]") {
+		t.Errorf("the lead was not told the answer: %v %s", err, b)
+	}
+	// review of B6, P2: a rewrite of the block with the same ask tells the lead no second time
+	goal("2026-10-30 14:32", "approve the k3s deploy")
+	cli(t, h, "list")
+	if b, _ := os.ReadFile(filepath.Join(h, "bus", "falcon.log")); strings.Count(string(b), "Repeat of [queue q1]") != 1 {
+		t.Errorf("want the lead told once, got:\n%s", b)
+	}
+	goal("2026-10-30 14:35", "approve the DNS change")
+	cli(t, h, "list") // q3 opens
+	goal("2026-10-30 14:40", "approve the DNS change; the TLS change")
+	cli(t, h, "list") // q3 withdrawn, q4 opens
+	if err := os.WriteFile(filepath.Join(h, "bus", "crius.log"), []byte("2026-10-30T14:50 DECISION crius:lead -> falcon:lead — [queue q3] owner: go\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cli(t, h, "list")
-	if got := rows(t, h)["q2"]; got != "answered owner: go" {
-		t.Errorf("q2: want the relayed answer kept, got %q", got)
+	if got := rows(t, h)["q3"]; got != "answered owner: go" {
+		t.Errorf("q3: want the relayed answer kept, got %q", got)
 	}
 }
 

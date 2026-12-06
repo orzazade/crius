@@ -5,6 +5,8 @@
 //	crius-queue list [--json]                     what waits, oldest first, and what was answered today
 //	crius-queue add --title T --from F [--do D] [--why W] [--unblocks U] [--options "A|B"]   prints the new id
 //	crius-queue answer <id|number> [--by who] <text…>   number = place in the list, as /waiting shows it
+//	crius-queue cards --json                      open rows not carded yet, shaped for AskUserQuestion (Card)
+//	crius-queue carded <id>                       mark a row carded; a second time changes nothing and says so
 //
 // Every NEED-OWNER bus line is a row without a call; a Crius DECISION/INFO/OWNER/ANSWER line whose text opens with
 // "[queue qN]" answers row qN (the tag further on answers nothing). list also reads every lead's
@@ -51,7 +53,7 @@ type usage string
 
 func (u usage) Error() string { return string(u) }
 
-const help = "usage: crius-queue init [--since T] | list [--json] | add --title T --from F [--do D] [--why W] [--unblocks U] [--options \"A|B\"] | answer <id|number> [--by who] <text…>"
+const help = "usage: crius-queue init [--since T] | list [--json] | add --title T --from F [--do D] [--why W] [--unblocks U] [--options \"A|B\"] | answer <id|number> [--by who] <text…> | cards --json | carded <id>"
 
 // View is what list --json prints: the mod draws it.
 type View struct {
@@ -60,6 +62,8 @@ type View struct {
 	Now      string   `json:"now"`
 	Unread   []string `json:"unread,omitempty"` // leads whose GOAL block cannot be read: what they ask is not here
 	Held     []string `json:"held,omitempty"`   // GOAL asks held back: the owner may have answered them already
+	Repeats  int      `json:"repeats"`          // questions refused as the owner answered them already (all time)
+	Untold   []string `json:"untold,omitempty"` // repeats whose asker could not be told the earlier answer, with why
 }
 
 // Item is a row with its age, as the pane shows it.
@@ -95,7 +99,7 @@ func run(home string, now time.Time, args []string, out io.Writer) error {
 			return err
 		}
 		v := View{Open: items(q.OpenRows(), now), Answered: items(q.AnsweredOn(now), now), Now: now.Format("2006-01-02T15:04"),
-			Unread: unread, Held: held}
+			Unread: unread, Held: held, Repeats: q.Repeats(), Untold: untold(q)}
 		if *asJSON {
 			return json.NewEncoder(out).Encode(v)
 		}
@@ -151,6 +155,36 @@ func run(home string, now time.Time, args []string, out io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(out, "[queue %s] %s\n", id, strings.TrimSpace(text))
+		return nil
+	case "cards":
+		asJSON := fs.Bool("json", false, "")
+		if err := fs.Parse(args[1:]); err != nil || fs.NArg() > 0 || !*asJSON {
+			return usage(help)
+		}
+		q, _, _, err := list(home, now)
+		if err != nil {
+			return err
+		}
+		cards := []Card{}
+		for _, r := range q.OpenRows() {
+			if r.Carded == "" {
+				cards = append(cards, card(r))
+			}
+		}
+		return json.NewEncoder(out).Encode(cards)
+	case "carded":
+		if len(args) != 2 {
+			return usage(help)
+		}
+		prev, err := ownerqueue.Card(home, now, args[1])
+		if err != nil {
+			return err
+		}
+		if prev != "" {
+			fmt.Fprintf(out, "%s was carded already at %s: nothing changed\n", args[1], prev)
+			return nil
+		}
+		fmt.Fprintf(out, "%s carded\n", args[1])
 		return nil
 	}
 	return usage(help)
@@ -282,6 +316,12 @@ func printList(out io.Writer, v View) {
 			fmt.Fprintln(out, "  ! "+u)
 		}
 	}
+	if len(v.Untold) > 0 {
+		fmt.Fprintf(out, "Asked again, but the asker could not be told your earlier answer (%d):\n", len(v.Untold))
+		for _, u := range v.Untold {
+			fmt.Fprintln(out, "  ! "+u)
+		}
+	}
 	if len(v.Held) > 0 {
 		fmt.Fprintf(out, "Held, as you may have answered them already (%d):\n", len(v.Held))
 		for _, h := range v.Held {
@@ -294,4 +334,70 @@ func printList(out io.Writer, v View) {
 			fmt.Fprintf(out, "  ✓ %s · %s\n", r.Title, r.Answer)
 		}
 	}
+}
+
+// Card is one open row as a Crius T3 session asks it with AskUserQuestion: Question stands alone (who asks, what, what
+// it unblocks), Header is at most 12 runes, Options are 2 to 4 with the recommended one first. Answer is the command
+// that records the owner's pick.
+type Card struct {
+	ID       string   `json:"id"`
+	Question string   `json:"question"`
+	Header   string   `json:"header"`
+	Options  []Option `json:"options"`
+	Unblocks string   `json:"unblocks,omitempty"`
+	Answer   string   `json:"answer"`
+}
+
+// Option is one button of a card.
+type Option struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// card shapes r: an option naming itself "recommended" or "my pick" goes first, then the others in their order, at
+// most 4. A row with fewer than 2 options asks something to do, so it gets "Done" (it is done) and "Not now" (the row
+// stays open); the session's free-text answer covers anything else.
+func card(r ownerqueue.Row) Card {
+	q := r.From + " asks: " + r.Title
+	if r.Do != "" && r.Do != r.Title {
+		q = r.From + " asks: " + r.Do
+	}
+	if r.Unblocks != "" {
+		q += " (unblocks: " + strings.TrimRight(r.Unblocks, ".") + ")"
+	}
+	var opts []Option
+	for _, o := range r.Options {
+		l := strings.ToLower(o)
+		if (strings.Contains(l, "recommended") && !strings.Contains(l, "not recommended")) || strings.Contains(l, "my pick") {
+			opts = append([]Option{{Label: o}}, opts...)
+		} else {
+			opts = append(opts, Option{Label: o})
+		}
+	}
+	if len(opts) > 4 {
+		opts = opts[:4]
+	}
+	switch len(opts) {
+	case 0:
+		opts = []Option{{"Done", "it is done: the row closes"}, {"Not now", "the row stays open"}}
+	case 1:
+		opts = append(opts, Option{"Not now", "the row stays open"})
+	}
+	h := []rune(r.From)
+	if len(h) > 12 {
+		h = h[:12]
+	}
+	return Card{ID: r.ID, Question: q, Header: string(h), Options: opts, Unblocks: r.Unblocks,
+		Answer: "crius-queue answer " + r.ID + " <label or text>"}
+}
+
+// untold names each repeat whose asker the bus would not take the earlier answer for (ownerqueue tell).
+func untold(q *ownerqueue.Queue) []string {
+	var out []string
+	for _, r := range q.Rows {
+		if r.State == ownerqueue.Repeat && strings.HasPrefix(r.Told, "not told") {
+			out = append(out, r.ID+" (repeat of "+r.RepeatOf+", "+r.From+"): "+r.Told)
+		}
+	}
+	return out
 }

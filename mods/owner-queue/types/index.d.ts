@@ -17,9 +17,11 @@ export type Item = {
   age: string
 }
 
+// untold: repeats whose asker could not be told the earlier answer, with why
 // unread: each lead whose GOAL block crius-queue could not read, as "<lead>: <why>"; held: each GOAL ask held back,
 // as "<lead>: <why>" (the owner may have answered it already)
-export type View = { open: Item[]; answered: Item[]; now: string; unread?: string[]; held?: string[] }
+// repeats: questions refused as the owner answered them already (all time)
+export type View = { open: Item[]; answered: Item[]; now: string; unread?: string[]; held?: string[]; repeats?: number; untold?: string[] }
 
 declare module 'claude-code' {
   interface PluginState {
