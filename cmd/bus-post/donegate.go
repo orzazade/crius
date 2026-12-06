@@ -25,11 +25,19 @@ var (
 
 const evidenceMax = 64 << 10
 
-// gatedProjects reads the gate list; a missing file is an empty list.
+// gatedProjects reads the gate list; a missing file is an empty list. It is stat'ed first: opening a FIFO would block.
 func gatedProjects(home string) (map[string]bool, error) {
-	b, err := os.ReadFile(filepath.Join(home, "state", "done-gate.projects"))
+	p := filepath.Join(home, "state", "done-gate.projects")
+	info, err := os.Stat(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
+	}
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a regular file", p)
+	}
+	var b []byte
+	if err == nil {
+		b, err = os.ReadFile(p)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("could not read the DONE gate list: %v", err)

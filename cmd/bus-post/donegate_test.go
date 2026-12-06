@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/orzazade/crius/internal/testutil"
 )
@@ -180,4 +182,33 @@ func TestEvidenceMustBeASmallRegularFile(t *testing.T) {
 	p := evidence(t, home, strings.Repeat("filler line\n", 64<<10/12+1)+goodEvidence)
 	rc, errs = postDone(t, log, "demo:build", "M3 done evidence: "+p)
 	wantRefused(t, log, rc, errs, "lacks item, sha, test, counts, exit, where, readback")
+}
+
+// Re-check P3: a gate list that is a FIFO (or any non-regular file) warns and gates nothing; it never hangs bus-post.
+func TestAFIFOGateListWarnsAndNeverHangs(t *testing.T) {
+	home, log := gateHome(t, "")
+	if err := os.MkdirAll(filepath.Join(home, "state"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(home, "state", "done-gate.projects"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	type res struct {
+		rc   int
+		errs string
+	}
+	done := make(chan res, 1)
+	go func() {
+		rc, errs := postDone(t, log, "demo:build", "M3 done")
+		done <- res{rc, errs}
+	}()
+	select {
+	case r := <-done:
+		if r.rc != 0 || strings.Count(r.errs, "bus-post: warning: could not read the DONE gate list") != 1 ||
+			!strings.Contains(r.errs, "is not a regular file") {
+			t.Fatalf("want rc 0 and one not-a-regular-file warning, got rc %d:\n%s", r.rc, r.errs)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("bus-post hung opening a FIFO gate list")
+	}
 }
