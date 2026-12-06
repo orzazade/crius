@@ -49,8 +49,8 @@ type Stats struct {
 	T3Skipped                                        map[string]int `json:",omitempty"` // t3quota.go: samples no record places, per reason
 	// DeadLinks: transcript links whose target retention deleted (transcripts.go), skipped and named in Warnings.
 	DeadLinks int `json:",omitempty"`
-	// items.go: DONE lines whose evidence filed an item, ones whose evidence opened none (named in Warnings), and items
-	// accepted by their verdicts
+	// items.go: DONE lines whose evidence filed an item, ones whose evidence opened none (counted in one warning), and
+	// items accepted by their verdicts
 	DoneFiled, DoneNoItem, ItemsAccepted int `json:",omitempty"`
 }
 
@@ -62,6 +62,7 @@ type runner struct {
 	touched map[string]bool
 	// worktrees: each session's recorded git worktree (store.Worktrees), read at the start and again by recordWorktrees.
 	worktrees map[string]*store.Worktree
+	items     itemNotes // items.go: what it skipped this run, one warning per kind
 }
 
 func utcNow() string { return time.Now().UTC().Format("2006-01-02T15:04:05Z") }

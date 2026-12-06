@@ -4,8 +4,8 @@
 //
 // A checked result is one independent check (docs/RULES.md §3.4):
 //   - crius:   a VERIFIED line sent by crius:lead, filed under the project it was sent to;
-//   - team-qa: a VERIFIED line sent by a role with "qa" in its name; any other sender's VERIFIED is a self or peer
-//     check and is left out (counted as Self);
+//   - team-qa: a VERIFIED line sent by a role that is qa or starts with qa- (store.Independent, the rule item verdicts
+//     use too); any other sender's VERIFIED is a self or peer check and is left out (counted as Self);
 //   - ticket:  the first full pass of ticket-check per ticket (its summary line "ticket-check <id>: N of N checks
 //     passed") in tool output (see passes) or on a bus line other than a DONE, unless a counted VERIFIED line
 //     already names the ticket;
@@ -508,7 +508,8 @@ func classify(lines []line, ps map[string]Pass) *Result {
 		kind, p := "crius", l.to
 		if l.sender != "crius:lead" {
 			kind, p = "team-qa", l.from
-			if !strings.Contains(l.role, "qa") { // a builder, dev, lead or peer checking: no independent check
+			// a builder, dev, lead or peer checking is no independent check; a bare sender is a role, lower-cased as ingest does
+			if !store.Independent(strings.ToLower(l.sender)) {
 				r.Self++
 				continue
 			}

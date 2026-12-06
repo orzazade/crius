@@ -3,8 +3,8 @@ package store
 // Items filed from a DONE's evidence, and the independent verdicts that close them (docs/RULES.md §1.3-1.4).
 // crius-ingest files a DONE whose `evidence:` file passes the gate as an item (FileDone), and each later VERIFIED
 // (pass) or FAIL (fail) from an independent checker that names it as a verdict (FileVerdict). An independent checker is
-// crius:lead or a role with "qa" in its name, never the item's builder (the DONE's sender). The newest verdict per
-// checker counts. A small item is accepted on one pass with more passes than fails; a merge item needs three distinct
+// crius:lead or a role qa or qa-… (Independent), never the item's builder (the DONE's sender). The newest verdict per
+// checker since the item's newest DONE counts. A small item is accepted on one pass with more passes than fails; a merge item needs three distinct
 // checkers and more passes than fails (2 of 3 at least). Every close goes through mayClose, the hand-run
 // `record accept` too: an item is never accepted on its builder's own word.
 
@@ -59,40 +59,47 @@ type Tally struct {
 	Verdicts                []Verdict
 }
 
-// Independent says whether a bus sender's verdict is an independent check (RULES §3.4): crius:lead, or a role with
-// "qa" in its name.
+// Independent is the one rule for an independent check (RULES §3.4), for crius-score and for item verdicts alike: the
+// sender is crius:lead, or its role is qa or starts with qa- (as digest/verify.go reads a lead's checks). A bare role
+// is its own role. Independence is by role name: a bus line carries no session.
 func Independent(sender string) bool {
-	p, role, ok := strings.Cut(sender, ":")
-	return ok && Slug.MatchString(p) && Slug.MatchString(role) && (sender == "crius:lead" || strings.Contains(role, "qa"))
+	if sender == "crius:lead" {
+		return true
+	}
+	role := sender
+	if _, r, ok := strings.Cut(sender, ":"); ok {
+		role = r
+	}
+	return role == "qa" || strings.HasPrefix(role, "qa-")
 }
 
 var wordTrim = "()[]{}.,;:'\"`"
 
-// ItemWord is the word an evidence `item` value names its item by: its first word with a letter and a digit (a row id
-// like M3, F-118 or demo#4, RULES §3.1), without punctuation around it; "" when it has none. A plain word such as the
-// project's name would match every line that mentions it.
+// ItemWord is the word an evidence `item` value names its item by: its first word with an id's shape, an upper-case
+// letter first and a digit in it (M3, F-118, B1+B3, AB-7; RULES §3.1), without punctuation around it; "" when it has
+// none. A lower-case word (v2, env020, k8s) or the project's name would match lines about other things.
 func ItemWord(item string) string {
 	for _, f := range strings.Fields(item) {
-		f = strings.Trim(f, wordTrim)
-		if itemWordRe.MatchString(f) && strings.ContainsAny(f, "0123456789") &&
-			strings.ContainsFunc(f, func(c rune) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }) {
+		if f = strings.Trim(f, wordTrim); itemWordRe.MatchString(f) && strings.ContainsAny(f, "0123456789") {
 			return f
 		}
 	}
 	return ""
 }
 
-var itemWordRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._#+-]*$`)
+var itemWordRe = regexp.MustCompile(`^[A-Z][A-Za-z0-9._#+-]*$`)
 
-// FileDone files the item a DONE names, once per DONE line: the first DONE for an evidence item word in a project opens
-// it (or fills an item opened by hand when the word is its id), a later one moves it to the newer sha.
+// FileDone files the item a DONE names, once per DONE line: a DONE for an evidence item word with no open item of that
+// word in the project opens a new one; a DONE for the open one moves it to the newer sha, and only verdicts at or after
+// that DONE count (ItemTally).
 func FileDone(ctx context.Context, q execer, in DoneInput) (string, error) {
 	word := ItemWord(in.Item)
 	switch {
 	case !Slug.MatchString(in.Project):
 		return "", refused("bad project slug %q", in.Project)
 	case word == "":
-		return "", refused("evidence item %q has no word with a letter and a digit (like M3 or F-118) to name it", in.Item)
+		return "", refused("evidence item %q has no id-shaped word (an upper-case letter first and a digit, like M3 or"+
+			" F-118) to name it", in.Item)
 	case !hexRe.MatchString(in.Sha):
 		return "", refused("sha %q is no git sha", in.Sha)
 	case in.Gate != GateSmall && in.Gate != GateMerge:
@@ -108,15 +115,8 @@ func FileDone(ctx context.Context, q execer, in DoneInput) (string, error) {
 	default:
 		return "", err
 	}
-	if itemIDRe.MatchString(word) && strings.HasPrefix(word, in.Project+"#") {
-		id = word
-	}
-	where, arg := "project = ? and evidence_item = ?", []any{in.Project, word}
-	if id != "" {
-		where, arg = "id = ?", []any{id}
-	}
-	var builder sql.NullString
-	err := q.QueryRowContext(ctx, "select id, builder from item where "+where, arg...).Scan(&id, &builder)
+	err := q.QueryRowContext(ctx, "select id from item where project = ? and evidence_item = ? and state = 'open'"+
+		" order by n desc limit 1", in.Project, word).Scan(&id)
 	switch {
 	case err == sql.ErrNoRows:
 		crit, err := criteriaJSON([]string{in.Criteria})
@@ -124,9 +124,7 @@ func FileDone(ctx context.Context, q execer, in DoneInput) (string, error) {
 			return "", err
 		}
 		var n int
-		if id != "" {
-			fmt.Sscanf(id[len(in.Project)+1:], "%d", &n)
-		} else if err := q.QueryRowContext(ctx, "select coalesce(max(n), 0) + 1 from item where project = ?",
+		if err := q.QueryRowContext(ctx, "select coalesce(max(n), 0) + 1 from item where project = ?",
 			in.Project).Scan(&n); err != nil {
 			return "", err
 		}
@@ -140,9 +138,7 @@ func FileDone(ctx context.Context, q execer, in DoneInput) (string, error) {
 		return "", err
 	default:
 		// the newer DONE's sha; the first builder and gate stay (a second sender does not make the first independent)
-		if _, err := q.ExecContext(ctx, "update item set sha = ?, evidence_item = coalesce(evidence_item, ?),"+
-			" builder = coalesce(builder, ?), gate = coalesce(gate, ?) where id = ?", in.Sha, word, in.Builder, in.Gate,
-			id); err != nil {
+		if _, err := q.ExecContext(ctx, "update item set sha = ? where id = ?", in.Sha, id); err != nil {
 			return "", err
 		}
 	}
@@ -213,9 +209,11 @@ func ItemTally(ctx context.Context, q execer, id string) (Tally, error) {
 		return t, err
 	}
 	t.Gate, t.Builder, t.Sha = gate.String, builder.String, sha.String
-	rows, err := q.QueryContext(ctx, "select checker, pass, ref, ts from verdict v where item = ? and id = (select w.id"+
-		" from verdict w where w.item = v.item and w.checker = v.checker order by w.ts desc, w.id desc limit 1)"+
-		" order by ts, id", id)
+	// verdicts at or after the item's newest DONE: a re-DONE at a new sha starts the count again
+	rows, err := q.QueryContext(ctx, "with since as (select coalesce(max(ts), '') ts from item_done where item = ?1),"+
+		" v as (select * from verdict where item = ?1 and ts >= (select ts from since))"+
+		" select checker, pass, ref, ts from v where id = (select w.id from v w where w.checker = v.checker"+
+		" order by w.ts desc, w.id desc limit 1) order by ts, id", id)
 	if err != nil {
 		return t, err
 	}

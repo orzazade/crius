@@ -37,6 +37,7 @@ create table if not exists event (
   id integer primary key, ts text, project text, kind text not null, actor text, session text, item text, refs text,
   text text, taint integer not null default 0, verified integer not null default 0, source_key text not null unique);
 create index if not exists event_session on event (session, kind);
+create index if not exists event_kind_ts on event (kind, ts);
 create table if not exists decision (
   id text primary key, project text, ts text, title text, decided_by text, supersedes text, file text, line integer,
   session text, taint integer not null default 0);

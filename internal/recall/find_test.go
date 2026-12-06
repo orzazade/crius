@@ -229,6 +229,16 @@ func TestARecipientIsNotACitation(t *testing.T) {
 	}
 }
 
+// A FAIL line keeps its recipients too (lineVersion l4): nothing under refs "to", at any depth, is a citation.
+func TestNothingUnderARecipientIsACitation(t *testing.T) {
+	db := open(t)
+	event(t, db, "2026-12-08T03:00:00Z", "crius", "fail", "F-1 · rc 1", `{"to":[["abcdef1:lead"]]}`)
+	cited := event(t, db, "2026-12-08T03:01:00Z", "crius", "done", "x", `{"sha":["abcdef1"]}`)
+	if r := find(t, db, Query{Text: "abcdef1"}); len(r.Hits) != 1 || r.Hits[0].ID != fmt.Sprint("event:", cited) {
+		t.Fatalf("a recipient was read as a citation: %+v", r.Hits)
+	}
+}
+
 // Review 0178403: a cited id matches whole (demo#1 is not demo#11); a full sha finds events citing its short form;
 // an id with no row is a true "no", not a word search; sessions are a kind.
 func TestFindMatchesIDsWhole(t *testing.T) {

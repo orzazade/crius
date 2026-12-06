@@ -28,14 +28,15 @@ A piece of work is done only when all of these hold:
    readback: git log -1 demo/m3 (what a checker reads there)
    kind: small (optional: merge for code that merges, small by default)
    ```
-   crius-ingest files each such DONE as an item in record.db (the first word of `item` with a letter and a digit, like M3, names it;
-   the sender is its builder) and closes it only on independent verdicts (1.4).
+   From 2026-12-07 on, crius-ingest files each such DONE as an item in record.db: the first word of `item` with an
+   upper-case letter first and a digit (M3, F-118, B1+B3) names it, the sender is its builder. Evidence written more
+   than 10 min after the DONE opens no item. A DONE for an item that is not open opens a new one.
 4. **Checked by someone else.** QA, or Crius, re-runs the check on a clean checkout of that sha with real-shaped
    data before it is reported to the owner. A builder's own word never closes an item. With batch gates, the team's QA
    batch gate is that check and the lead merges on it; Crius does not re-run it (owner, 2026-10-25).
-   In record.db a verdict is a VERIFIED (pass) or a FAIL (fail) line at or after the DONE that names the item's word,
-   id or sha, from crius:lead (for the project it is sent to) or a qa role of the project, never from the builder. The
-   newest verdict per checker counts. A `small` item closes on one pass with more passes than fails; a `merge` item
+   In record.db a verdict is a VERIFIED (pass) or a FAIL (fail) line at or after the item's newest DONE (a re-DONE
+   starts the count again) that names the item's word whole (`M3.1` is not `M3`), its id or its sha, from an independent
+   checker (3.4) of the project, never from the builder. The newest verdict per checker counts. A `small` item closes on one pass with more passes than fails; a `merge` item
    needs 3 distinct checkers and more passes than fails (2 of 3 at least). A close without an acceptance from another
    agent is refused, `crius-rec record accept` included. `crius-rec show <project>#<n>` prints the checkers and verdicts.
 5. **Live where it is meant to work.** Installed or deployed and seen working there (one live check), not only in tests.
@@ -101,12 +102,13 @@ Details: [docs/MEMORY-AND-MEASUREMENT.md](MEMORY-AND-MEASUREMENT.md) §7b, `~/.c
    A check counts only as one bus line per milestone:
    `VERIFIED crius:lead -> <project:role> — <ref> · <evidence>`, where `<ref>` is a sha, the milestone's own ref
    (e.g. F-126) or its exact text. The lead's QA may post these too. Prose like "checked PASS" does not count.
-   A check counts only when it is independent: a Crius VERIFIED, a team QA VERIFIED (sent by a role with "qa" in its
-   name), a full ticket-check pass or a batch gate pass with 0 failures (`crius-score` counts these). A pass counts only
+   A check counts only when it is independent: a Crius VERIFIED, a team QA VERIFIED (sent by the role `qa` or one
+   starting `qa-`; `qa2` is not one), a full ticket-check pass or a batch gate pass with 0 failures (`crius-score` counts these). A pass counts only
    from tool output: ticket-check run logs in `runs/` (the name holds `ticketcheck` or `ticket-check`),
    `ticket-check*.txt` files under `state/tickets/`, the output of a Bash ticket-check or ticket-report call in a
    session transcript, and bus lines other than DONE; never from a DONE, its `bus/notes/` file or a handover note. A
-   VERIFIED from any other role (builder, dev, lead, peer) does not count.
+   VERIFIED from any other role (builder, dev, lead, peer) does not count. Independence is by role name
+   (store.Independent, one rule for crius-score and record.db verdicts): a bus line carries no session.
    bus-post checks the sha the line checked against the named run log in ~/.crius/runs: the one sha the ref names, else
    the first word after it (`row F-118 · <sha> · …`); other shas and numbers after the ref (a baseline, a CI run id)
    are free of it. The run log is named by path or by its bare name. A live walk (a criterion walked on the running

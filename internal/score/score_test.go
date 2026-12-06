@@ -564,3 +564,17 @@ func TestATicketReportCommandsPassCounts(t *testing.T) {
 		t.Fatalf("a ticket-report command's pass must count: %v", r.Passes)
 	}
 }
+
+// One independence rule with ingest (store.Independent): a role that is qa or starts qa- is team QA; qa2 or qaboss is
+// not (decision 5 of the B4 review).
+func TestTeamQAIsARoleQAOrQADash(t *testing.T) {
+	r := bus(t, map[string]string{"acme": `
+2026-11-30T10:00 DONE acme:builder -> acme:lead — login fix 4e5f6a7b
+2026-11-30T10:10 VERIFIED acme:qa-2 -> acme:lead — 4e5f6a7b · walked
+2026-11-30T10:20 VERIFIED acme:qa2 -> acme:lead — 4e5f6a7b · walked
+2026-11-30T10:30 VERIFIED acme:qaboss -> acme:lead — 4e5f6a7b · walked
+`})
+	if k := kinds(r); k["team-qa"] != 1 || r.Self != 2 {
+		t.Fatalf("want qa-2 counted, qa2 and qaboss self checks: checks %v, self %d", r.Checks, r.Self)
+	}
+}

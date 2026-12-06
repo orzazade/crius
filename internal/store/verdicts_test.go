@@ -98,7 +98,7 @@ func TestAMergeItemNeedsThreeCheckersAndMorePassesThanFails(t *testing.T) {
 			_, _, db := openStore(t)
 			id := doneItem(t, db, "merge")
 			for i, pass := range c.votes {
-				if err := verdict(t, db, id, []string{"crius:lead", "demo:qa", "demo:qa2"}[i], pass, i+1); err != nil {
+				if err := verdict(t, db, id, []string{"crius:lead", "demo:qa", "demo:qa-2"}[i], pass, i+1); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -118,7 +118,7 @@ func TestACheckersNewestVerdictCounts(t *testing.T) {
 	for i, v := range []struct {
 		who  string
 		pass bool
-	}{{"demo:qa", false}, {"demo:qa2", true}, {"crius:lead", false}, {"demo:qa", true}} {
+	}{{"demo:qa", false}, {"demo:qa-2", true}, {"crius:lead", false}, {"demo:qa", true}} {
 		if err := verdict(t, db, id, v.who, v.pass, i+1); err != nil {
 			t.Fatal(err)
 		}
@@ -132,52 +132,102 @@ func TestACheckersNewestVerdictCounts(t *testing.T) {
 	}
 }
 
-// The hand path: crius-rec record accept with the builder's own VERIFIED as the review is refused.
-func TestRecordAcceptWithTheBuildersOwnReviewIsRefused(t *testing.T) {
-	db, _ := acceptFixture(t)
-	if _, err := FileDone(context.Background(), db, DoneInput{Source: "bus:y:1", Project: "demo", Builder: "crius:lead",
-		Item: "demo#1", Sha: "abc1234", Gate: "small", Criteria: "x", TS: "2026-10-19T10:30:00Z"}); err != nil {
+// handItem files item B4 on abc1234 (built by builder, the given gate) next to acceptFixture's demo#1, and gives its id
+// and the fixture's CI and review events.
+func handItem(t *testing.T, builder, gate string) (db *sql.DB, id, ci, review string) {
+	t.Helper()
+	db, ev := acceptFixture(t)
+	id, err := FileDone(context.Background(), db, DoneInput{Source: "bus:y:1", Project: "demo", Builder: builder,
+		Item: "B4", Sha: "abc1234", Gate: gate, Criteria: "x", TS: "2026-10-19T10:30:00Z"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	ev := map[string]string{}
-	for _, name := range []string{"revA", "ciA"} {
-		var n int
-		db.QueryRow("select id from event where source_key = ?", "t:"+name).Scan(&n)
-		ev[name] = fmt.Sprint("event:", n)
-	}
-	_, err := RecordAccept(db, AcceptInput{Item: "demo#1", Revision: "abc1234",
-		Checks: []string{"1=" + ev["ciA"], "2=" + ev["ciA"]}, Review: ev["revA"], By: "crius"})
-	if !IsRefused(err) || !strings.Contains(err.Error(), "built demo#1") {
+	return db, id, ev["ciA"], ev["revA"]
+}
+
+// The hand path: crius-rec record accept with the builder's own VERIFIED as the review is refused.
+func TestRecordAcceptWithTheBuildersOwnReviewIsRefused(t *testing.T) {
+	db, id, ci, review := handItem(t, "crius:lead", "small") // revA is crius:lead's VERIFIED
+	_, err := RecordAccept(db, AcceptInput{Item: id, Revision: "abc1234", Checks: []string{"1=" + ci}, Review: review,
+		By: "crius"})
+	if !IsRefused(err) || !strings.Contains(err.Error(), "built "+id) {
 		t.Fatalf("want refused, got %v", err)
 	}
-	if acceptRows(t, db) != 0 || itemState(t, db, "demo#1") != "open" {
+	if acceptRows(t, db) != 0 || itemState(t, db, id) != "open" {
 		t.Fatal("an acceptance was written")
+	}
+	// another builder's item takes the same review
+	db, id, ci, review = handItem(t, "demo:builder", "small")
+	if _, err := RecordAccept(db, AcceptInput{Item: id, Revision: "abc1234", Checks: []string{"1=" + ci}, Review: review,
+		By: "crius"}); err != nil {
+		t.Fatal(err)
 	}
 }
 
 // The hand path cannot close a merge item before three checkers.
 func TestRecordAcceptOfAMergeItemWithoutThreeCheckersIsRefused(t *testing.T) {
-	db, _ := acceptFixture(t)
-	if _, err := FileDone(context.Background(), db, DoneInput{Source: "bus:y:1", Project: "demo", Builder: "demo:builder",
-		Item: "demo#1", Sha: "abc1234", Gate: "merge", Criteria: "x", TS: "2026-10-19T10:30:00Z"}); err != nil {
-		t.Fatal(err)
-	}
-	var a, r int
-	db.QueryRow("select id from event where source_key = 't:ciA'").Scan(&a)
-	db.QueryRow("select id from event where source_key = 't:revA'").Scan(&r)
-	_, err := RecordAccept(db, AcceptInput{Item: "demo#1", Revision: "abc1234",
-		Checks: []string{fmt.Sprint("1=event:", a), fmt.Sprint("2=event:", a)}, Review: fmt.Sprint("event:", r), By: "crius"})
+	db, id, ci, review := handItem(t, "demo:builder", "merge")
+	_, err := RecordAccept(db, AcceptInput{Item: id, Revision: "abc1234", Checks: []string{"1=" + ci}, Review: review,
+		By: "crius"})
 	if !IsRefused(err) || !strings.Contains(err.Error(), "0 of 3 checkers") {
 		t.Fatalf("want refused, got %v", err)
 	}
 }
 
-// The project's own name is no item word: it would match every line that mentions the project.
-func TestTheItemWordIsTheFirstWordWithALetterAndADigit(t *testing.T) {
+// The item word has an id's shape: an upper-case letter first and a digit (review of 9666e5c1, decision 3).
+func TestTheItemWordIsTheFirstWordWithAnIDShape(t *testing.T) {
 	for in, want := range map[string]string{"B4 export button": "B4", "crius-next B1+B3 (score, gate)": "B1+B3",
-		"(F-118) done": "F-118", "demo#4": "demo#4", "export button": ""} {
+		"(F-118) done": "F-118", "AB-7 fix": "AB-7", "demo#4": "", "export button": "", "v2 build": "",
+		"env020 deploy": "", "k8s probe": "", "2fa login": ""} {
 		if got := ItemWord(in); got != want {
 			t.Errorf("ItemWord(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// One rule for crius-score and ingest: crius:lead, or a role that is qa or starts qa- (digest/verify.go).
+func TestIndependentIsCriusLeadOrAQARole(t *testing.T) {
+	for sender, want := range map[string]bool{"crius:lead": true, "demo:qa": true, "demo:qa-2": true, "qa": true,
+		"demo:qa2": false, "demo:qaboss": false, "demo:lead": false, "demo:aqa": false, "crius:digest": false} {
+		if got := Independent(sender); got != want {
+			t.Errorf("Independent(%q) = %v, want %v", sender, got, want)
+		}
+	}
+}
+
+// A DONE for an item that is no longer open opens a new item (decision 4).
+func TestADoneForAnAcceptedItemOpensANewItem(t *testing.T) {
+	_, _, db := openStore(t)
+	id := doneItem(t, db, "small")
+	if err := verdict(t, db, id, "demo:qa", true, 1); err != nil {
+		t.Fatal(err)
+	}
+	again, err := FileDone(context.Background(), db, DoneInput{Source: "bus:x:2", Project: "demo", Builder: "demo:builder",
+		Item: "B4 export button", Sha: "def5678", Gate: "small", Criteria: "x", TS: "2026-12-01T12:00:00Z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again == id || itemState(t, db, id) != "accepted" || itemState(t, db, again) != "open" {
+		t.Fatalf("second DONE filed %s (first %s, %s)", again, id, itemState(t, db, id))
+	}
+}
+
+// Only verdicts at or after an item's newest DONE count: a re-DONE at a new sha starts the count again (decision 4).
+func TestAReDoneStartsTheCountAgain(t *testing.T) {
+	_, _, db := openStore(t)
+	id := doneItem(t, db, "small")
+	if err := verdict(t, db, id, "demo:qa", false, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FileDone(context.Background(), db, DoneInput{Source: "bus:x:2", Project: "demo", Builder: "demo:builder",
+		Item: "B4 export button", Sha: "def5678", Gate: "small", Criteria: "x", TS: "2026-12-01T11:05:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := verdict(t, db, id, "demo:qa-2", true, 10); err != nil {
+		t.Fatal(err)
+	}
+	if got := itemState(t, db, id); got != "accepted" {
+		tl, _ := ItemTally(context.Background(), db, id)
+		t.Fatalf("state %s, tally %+v: the fail on the old sha still counts", got, tl)
 	}
 }
