@@ -4,19 +4,21 @@
 //
 // A checked result is one independent check (docs/RULES.md §3.4):
 //   - crius:   a VERIFIED line sent by crius:lead, filed under the project it was sent to;
-//   - team-qa: a VERIFIED line sent by anyone else, except a self check: a sender role holding "builder" or "dev", or a
-//     role without "qa" whose sender posted a DONE naming one of the line's sha/PR/row tokens;
+//   - team-qa: a VERIFIED line sent by a role with "qa" in its name; any other sender's VERIFIED is a self or peer
+//     check and is left out (counted as Self);
 //   - ticket:  the first full pass of ticket-check per ticket (its summary line "ticket-check <id>: N of N checks
-//     passed"), unless a crius:lead VERIFIED line already names the ticket;
-//   - gate:    the first line naming a passed batch gate per gate sha ("gate <sha8> … n/0/m" with no FAIL), unless a
-//     crius:lead VERIFIED line already names the sha.
+//     passed") on a bus line other than a DONE or in a tool output file, unless a counted VERIFIED line already names
+//     the ticket;
+//   - gate:    the first non-DONE line naming a passed batch gate per gate sha ("gate <sha8> … n/0/m" with no FAIL),
+//     unless a counted VERIFIED line already names the sha.
 //
-// A DONE claim (not from crius:lead, crius:digest or crius:weekly) is checked when a crius or team-qa check of the same
-// project at or after it names one of its tokens, when it names a ticket whose last full ticket-check pass is on or
-// after its day, or when it reports a 0-failure gate itself or names a gate sha that passed.
+// A DONE line is the builder's own words, so a pass it reports is no check. A DONE claim (not from crius:lead,
+// crius:digest or crius:weekly) is checked when a crius or team-qa check of the same project at or after it names one
+// of its tokens, when it names a ticket whose last full ticket-check pass is on or after its day, or when it names a
+// gate sha that passed.
 //
-// The counting follows the research count it replaces (crius-next numbers/A1-checked-v2.sh), so the two can be held
-// side by side.
+// The counting started from the research count it replaces (crius-next numbers/A1-checked-v2.sh); it is stricter on
+// team QA, on DONE lines and on checks a team-qa VERIFIED already names (deep review P1-1, P2-2, P2-3).
 package score
 
 import (
@@ -208,7 +210,9 @@ func passes(home string, lines []line) (map[string]Pass, error) {
 		}
 	}
 	for _, l := range lines {
-		scan(l.text, l.date)
+		if l.typ != "DONE" { // a DONE is the builder's own claim, not tool output
+			scan(l.text, l.date)
+		}
 	}
 	key := []byte("checks passed")
 	walk := func(dir string, each func(path string, d fs.DirEntry) error) error {
@@ -275,6 +279,7 @@ func passes(home string, lines []line) (map[string]Pass, error) {
 // names every team's tickets) and waits.log are left out. "?" when no log names it.
 func ticketProject(raw map[string][]string, ticket string) string {
 	best, n := "?", 0
+	re := regexp.MustCompile(`(?:^|[^0-9])` + regexp.QuoteMeta(ticket) + `(?:[^0-9]|$)`) // whole digit runs only
 	names := make([]string, 0, len(raw))
 	for name := range raw {
 		names = append(names, name)
@@ -286,7 +291,7 @@ func ticketProject(raw map[string][]string, ticket string) string {
 		}
 		c := 0
 		for _, s := range raw[name] {
-			if strings.Contains(s, ticket) {
+			if re.MatchString(s) {
 				c++
 			}
 		}
@@ -331,19 +336,8 @@ func Count(home string) (*Result, error) {
 func classify(lines []line, ps map[string]Pass) *Result {
 	r := &Result{}
 	isNotClaim := map[string]bool{"crius:lead": true, "crius:digest": true, "crius:weekly": true}
-	// every non-ticket token of every DONE, per sender: the self-check test
-	dtok := map[string]bool{}
-	for _, l := range lines {
-		if l.typ == "DONE" {
-			for _, t := range l.toks {
-				if !strings.HasPrefix(t, "tk:") {
-					dtok[l.sender+" "+t] = true
-				}
-			}
-		}
-	}
-	vset := map[string]string{} // project token -> newest stamp of a crius or team-qa check naming it
-	onCrius := map[string]bool{}
+	vset := map[string]string{}  // project token -> newest stamp of a crius or team-qa check naming it
+	onCheck := map[string]bool{} // tokens and tickets a counted VERIFIED names: a gate or ticket pass there is no new check
 	for _, l := range lines {
 		if l.typ != "VERIFIED" {
 			continue
@@ -351,15 +345,7 @@ func classify(lines []line, ps map[string]Pass) *Result {
 		kind, p := "crius", l.to
 		if l.sender != "crius:lead" {
 			kind, p = "team-qa", l.from
-			self := strings.Contains(l.role, "builder") || strings.Contains(l.role, "dev")
-			if !self && !strings.Contains(l.role, "qa") {
-				for _, t := range l.toks {
-					if !strings.HasPrefix(t, "tk:") && dtok[l.sender+" "+t] {
-						self = true
-					}
-				}
-			}
-			if self {
+			if !strings.Contains(l.role, "qa") { // a builder, dev, lead or peer checking: no independent check
 				r.Self++
 				continue
 			}
@@ -369,25 +355,24 @@ func classify(lines []line, ps map[string]Pass) *Result {
 			if k := p + " " + t; l.stamp > vset[k] {
 				vset[k] = l.stamp
 			}
-			if kind == "crius" {
-				onCrius[strings.Replace(t, "gatepass:", "sha:", 1)] = true
-			}
+			onCheck[strings.Replace(t, "gatepass:", "sha:", 1)] = true
 		}
-		if kind == "crius" {
-			for _, n := range numbers(l.text) {
-				onCrius["tk:"+n] = true
-			}
+		for _, n := range numbers(l.text) {
+			onCheck["tk:"+n] = true
 		}
 	}
 	gates := map[string]bool{}
 	for _, l := range lines {
+		if l.typ == "DONE" { // a builder's own gate claim is no gate pass
+			continue
+		}
 		for _, t := range l.toks {
 			g, ok := strings.CutPrefix(t, "gatepass:")
 			if !ok || gates[g] {
 				continue
 			}
 			gates[g] = true
-			if !onCrius["sha:"+g] {
+			if !onCheck["sha:"+g] {
 				r.Checks = append(r.Checks, Check{l.date, l.from, "gate", g})
 			}
 		}
@@ -398,7 +383,7 @@ func classify(lines []line, ps map[string]Pass) *Result {
 	}
 	sort.Strings(tickets)
 	for _, t := range tickets {
-		if !onCrius["tk:"+t] {
+		if !onCheck["tk:"+t] {
 			r.Checks = append(r.Checks, Check{ps[t].First, ps[t].Project, "ticket", t})
 		}
 	}
@@ -408,10 +393,7 @@ func classify(lines []line, ps map[string]Pass) *Result {
 		}
 		ok := false
 		for _, t := range l.toks {
-			switch {
-			case strings.HasPrefix(t, "gatepass:"):
-				ok = true
-			case strings.HasPrefix(t, "sha:") && gates[t[4:]]:
+			if strings.HasPrefix(t, "sha:") && gates[t[4:]] {
 				ok = true
 			}
 			if s, has := vset[l.from+" "+t]; has && s >= l.stamp {

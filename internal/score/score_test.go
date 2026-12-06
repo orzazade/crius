@@ -1,6 +1,8 @@
 package score
 
 import (
+	"database/sql"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,11 +120,11 @@ func TestAGatePassCounts(t *testing.T) {
 2026-11-30T11:10 INFO zephyr:gate -> zephyr:lead — gate e5f6a7b8 batch 5 FAIL on lint, 118/0/3
 2026-11-30T11:20 DONE zephyr:builder -> zephyr:lead — batch 6, gate 0c0d0e0f full run 90/0/1
 `})
-	if k := kinds(r); k["gate"] != 2 || len(r.Checks) != 2 {
-		t.Fatalf("want two gate passes (one names FAIL), got %v", r.Checks)
+	if k := kinds(r); k["gate"] != 1 || len(r.Checks) != 1 {
+		t.Fatalf("want one gate pass (one names FAIL, one is a DONE's own claim), got %v", r.Checks)
 	}
-	if len(r.Dones) != 2 || checked(r) != 2 {
-		t.Fatalf("a DONE naming a passed gate sha, and one reporting its own 0-failure gate, are checked: %+v", r.Dones)
+	if len(r.Dones) != 2 || checked(r) != 1 {
+		t.Fatalf("a DONE naming a passed gate sha is checked; one reporting its own 0-failure gate is not: %+v", r.Dones)
 	}
 }
 
@@ -281,5 +283,85 @@ func TestADatedLineOutsideTheGrammarIsCountedAsSkipped(t *testing.T) {
 `})
 	if r.Skipped != 1 || len(r.Dones) != 1 {
 		t.Fatalf("want 1 skipped line and 1 DONE: skipped %d, dones %+v", r.Skipped, r.Dones)
+	}
+}
+
+// Review P1-1: only a role with "qa" in its name is team QA; any other non-Crius VERIFIED is a self or peer check.
+func TestAPeerVerifiedWithoutQAInItsRoleIsASelfCheck(t *testing.T) {
+	r := bus(t, map[string]string{"x": `
+2026-11-30T10:00 DONE x:p5 -> x:lead — fixed login a1b2c3d
+2026-11-30T10:05 VERIFIED x:p5 -> x:lead — re-ran login, works
+`})
+	if len(r.Checks) != 0 || r.Self != 1 || checked(r) != 0 {
+		t.Fatalf("p5 re-running its own work is a self check: checks %v, self %d, dones %+v", r.Checks, r.Self, r.Dones)
+	}
+	r = bus(t, map[string]string{"x": `
+2026-11-30T10:00 DONE x:p5 -> x:lead — fixed login a1b2c3d
+2026-11-30T10:05 VERIFIED x:qa -> x:lead — a1b2c3d · login walk green
+`})
+	if k := kinds(r); k["team-qa"] != 1 || len(r.Checks) != 1 || checked(r) != 1 {
+		t.Fatalf("a qa role naming the sha is team QA: checks %v, dones %+v", r.Checks, r.Dones)
+	}
+}
+
+// Review P2-2: a gate or ticket pass a team-qa VERIFIED already names is one check, as with a crius one.
+func TestACheckAlreadyOnATeamQAVerifiedIsNotCountedTwice(t *testing.T) {
+	r := bus(t, map[string]string{"zephyr": `
+2026-11-30T11:00 INFO zephyr:gate -> zephyr:lead — gate a1b2c3d4 batch 4: 120/0/3 green
+2026-11-30T11:30 INFO zephyr:lead -> crius:lead — ticket-check 93333: 8 of 8 checks passed
+2026-11-30T12:00 VERIFIED zephyr:qa -> zephyr:lead — a1b2c3d4 · ticket 93333 · gate and ticket-check read
+`})
+	if k := kinds(r); k["team-qa"] != 1 || len(r.Checks) != 1 {
+		t.Fatalf("the gate and the ticket pass the team-qa line names are one check, not three: %v", r.Checks)
+	}
+}
+
+// Review P2-3: a builder's own DONE words are no gate or ticket pass.
+func TestAGateOrTicketPassInADoneLineIsNoCheck(t *testing.T) {
+	r := bus(t, map[string]string{"zephyr": `
+2026-11-30T10:00 DONE zephyr:builder -> zephyr:lead — gate abcd1234 ok 12/0/3
+2026-11-30T10:10 DONE zephyr:builder -> zephyr:lead — ticket 94444 · ticket-check 94444: 9 of 9 checks passed
+`})
+	if len(r.Checks) != 0 || checked(r) != 0 || len(r.Passes) != 0 {
+		t.Fatalf("passes claimed in DONE lines must not count: checks %v, dones %+v, passes %v", r.Checks, r.Dones, r.Passes)
+	}
+}
+
+// Review P3: a ticket is filed by whole digit runs; 191234 does not name ticket 91234.
+func TestATicketIsFiledByWholeDigitRunsOnly(t *testing.T) {
+	r := bus(t, map[string]string{"acme": `
+2026-11-30T11:00 INFO acme:lead -> crius:lead — ticket-check 91234: 5 of 5 checks passed
+`, "zephyr": `
+2026-11-30T10:00 INFO zephyr:lead -> zephyr:lead — size 191234 bytes
+2026-11-30T10:01 INFO zephyr:lead -> zephyr:lead — size 912345 bytes
+`})
+	if p := r.Passes["91234"]; p.Project != "acme" {
+		t.Fatalf("ticket 91234 filed under %q, want acme", p.Project)
+	}
+}
+
+// Review P2-4: one seven-day window sampled with a reset a few seconds apart is one window, not two.
+func TestWeekQuotaCountsAJitteredEpochOnce(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	const e = 1793440800
+	if _, err := db.Exec(`create table quota(account text, login text, epoch integer, seven_day_pct real);
+insert into quota values ('max','l1',?,70),('max','l1',?,60),('max','l1',?,40)`, e, e+30, e-7*24*3600); err != nil {
+		t.Fatal(err)
+	}
+	wq, err := weekQuota(db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := 0.0
+	for _, w := range wq {
+		sum += w.Pct
+	}
+	if math.Abs(sum-110) > 1e-9 {
+		t.Fatalf("want 110%% over all weeks (70 for the jittered window, 40 for the one before), got %.2f%%: %+v", sum, wq)
 	}
 }

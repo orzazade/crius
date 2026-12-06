@@ -195,21 +195,30 @@ func weekQuota(db *sql.DB, rows []Row) ([]WeekQuota, error) {
 		return nil, err
 	}
 	defer q.Close()
-	pct := map[string]float64{}
+	// a window's reset can be sampled a few seconds apart; to the hour it is one window (review P2-4)
+	type window struct {
+		login string
+		epoch int64
+	}
+	most := map[window]float64{}
 	for q.Next() {
-		var login string
-		var epoch int64
+		var w window
 		var used float64
-		if err := q.Scan(&login, &epoch, &used); err != nil {
+		if err := q.Scan(&w.login, &w.epoch, &used); err != nil {
 			return nil, err
 		}
-		start := time.Unix(epoch, 0).Add(-7 * 24 * time.Hour)
-		for k := range 7 {
-			pct[Week(start.AddDate(0, 0, k).Format("2006-01-02"))] += used / 7
-		}
+		w.epoch = (w.epoch + 1800) / 3600 * 3600
+		most[w] = max(most[w], used)
 	}
 	if err := q.Err(); err != nil {
 		return nil, err
+	}
+	pct := map[string]float64{}
+	for w, used := range most {
+		start := time.Unix(w.epoch, 0).Add(-7 * 24 * time.Hour)
+		for k := range 7 {
+			pct[Week(start.AddDate(0, 0, k).Format("2006-01-02"))] += used / 7
+		}
 	}
 	checks := map[string]int{}
 	for _, w := range rows {
