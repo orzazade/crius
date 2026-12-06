@@ -335,8 +335,7 @@ func TestAGoalAskAgainOpensAndAnAnswerToAWithdrawnRowIsKept(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(h, "bus", "falcon.log")); err != nil || !strings.Contains(string(b), "ANSWER crius:lead -> falcon:lead — Repeat of [queue q1]") {
 		t.Errorf("the lead was not told the answer: %v %s", err, b)
 	}
-	// review of B6, P2: a rewrite of the block with the same ask tells the lead no second time
-	goal("2026-10-30 14:32", "approve the k3s deploy")
+	// review of B6: the same block read again tells the lead no second time (a rewritten block may: review 2)
 	cli(t, h, "list")
 	if b, _ := os.ReadFile(filepath.Join(h, "bus", "falcon.log")); strings.Count(string(b), "Repeat of [queue q1]") != 1 {
 		t.Errorf("want the lead told once, got:\n%s", b)

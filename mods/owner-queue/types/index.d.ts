@@ -6,6 +6,7 @@ export type Item = {
   why?: string
   unblocks?: string
   detail?: string // what a GOAL ask points to (a file section, a label), read in when the row opened
+  earlier?: string // the owner's answer to the same question more than a day before: context only
   options?: string[]
   from: string
   opened: string

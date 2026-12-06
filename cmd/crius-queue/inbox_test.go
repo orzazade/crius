@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // B6: list shows what a row blocks, in the text list and in the JSON the pane reads, and counts the repeats.
@@ -67,5 +69,40 @@ func TestCardsListsOnlyUncardedOpenRowsAndCardedTwiceIsANoOp(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(h, "state", "owner-queue.jsonl")); err != nil || !strings.Contains(string(b), `"carded":"2026-10-30T14:00"`) {
 		t.Fatalf("carded not saved: %v %s", err, b)
+	}
+}
+
+// Review 2 of B6, P1: an ask the owner answered more than a day ago opens again, and its card says the earlier answer.
+// A GOAL lead that renews its block a day after the answer opens a row too.
+func TestAnAskAnsweredOverADayAgoOpensWithTheEarlierAnswerOnItsCard(t *testing.T) {
+	h := setup(t, "")
+	status := filepath.Join(h, "falcon.md")
+	goal := func(stamp, needs string) {
+		t.Helper()
+		if err := os.WriteFile(status, []byte("## GOAL ("+stamp+")\nGoal: g\n- [x] one · abc1234\nDone: 100% (1 of 1 milestones)\n"+
+			"Next: none\nNeeds owner: "+needs+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(h, "projects.toml"), []byte(fmt.Sprintf("[projects.falcon]\nleads = { lead = %q }\n", status)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	goal("2026-10-30 09:00", "switch envhub on")
+	cli(t, h, "list")
+	cli(t, h, "answer", "q1", "done")
+	goal("2026-10-30 14:30", "switch envhub on")
+	cli(t, h, "list") // q2: a repeat, the answer is minutes old
+	later := now.Add(26 * time.Hour)
+	goal("2026-10-31 15:50", "switch envhub on")
+	var b strings.Builder
+	if err := run(h, later, []string{"cards", "--json"}, &b); err != nil {
+		t.Fatal(err)
+	}
+	var cards []Card
+	if err := json.Unmarshal([]byte(b.String()), &cards); err != nil {
+		t.Fatal(err)
+	}
+	if len(cards) != 1 || !strings.Contains(cards[0].Question, "You answered on 2026-10-30T14:00: done") {
+		t.Fatalf("want the renewed ask as a card with the earlier answer, got %+v", cards)
 	}
 }

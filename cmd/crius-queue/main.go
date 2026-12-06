@@ -293,7 +293,7 @@ func printList(out io.Writer, v View) {
 		fmt.Fprintf(out, "Waiting on you (%d), oldest first\n", len(v.Open))
 		for i, r := range v.Open {
 			fmt.Fprintf(out, "%d %s · %s · %s · %s\n", i+1, r.Title, r.From, r.Age, r.ID)
-			for _, p := range [][2]string{{"Do", r.Do}, {"Why you", r.Why}, {"Unblocks", r.Unblocks}} {
+			for _, p := range [][2]string{{"Do", r.Do}, {"Why you", r.Why}, {"Unblocks", r.Unblocks}, {"Earlier", r.Earlier}} {
 				if p[1] != "" && p[1] != r.Title {
 					fmt.Fprintf(out, "    %-9s %s\n", p[0], p[1])
 				}
@@ -365,6 +365,9 @@ func card(r ownerqueue.Row) Card {
 	if r.Unblocks != "" {
 		q += " (unblocks: " + strings.TrimRight(r.Unblocks, ".") + ")"
 	}
+	if r.Earlier != "" { // the same question answered more than a day ago: context, the owner decides again
+		q += ". You" + strings.TrimPrefix(r.Earlier, "you")
+	}
 	var opts []Option
 	for _, o := range r.Options {
 		l := strings.ToLower(o)
@@ -391,11 +394,12 @@ func card(r ownerqueue.Row) Card {
 		Answer: "crius-queue answer " + r.ID + " <label or text>"}
 }
 
-// untold names each repeat whose asker the bus would not take the earlier answer for (ownerqueue tell).
+// untold names each repeat whose asker was not told the earlier answer, or may not have been ("telling": the save after
+// the post failed), as ownerqueue tell records it.
 func untold(q *ownerqueue.Queue) []string {
 	var out []string
 	for _, r := range q.Rows {
-		if r.State == ownerqueue.Repeat && strings.HasPrefix(r.Told, "not told") {
+		if r.State == ownerqueue.Repeat && (strings.HasPrefix(r.Told, "not told") || strings.HasPrefix(r.Told, "telling")) {
 			out = append(out, r.ID+" (repeat of "+r.RepeatOf+", "+r.From+"): "+r.Told)
 		}
 	}

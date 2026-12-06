@@ -88,6 +88,8 @@ type Row struct {
 	RepeatOf   string   `json:"repeatOf,omitempty"` // a Repeat row: the answered row it asks again
 	Told       string   `json:"told,omitempty"`     // a Repeat row: when the earlier answer was posted to the asker
 	Carded     string   `json:"carded,omitempty"`   // when a Crius T3 session showed the row as a card (Card)
+	Earlier    string   `json:"earlier,omitempty"`  // the owner's answer to the same question more than a day before: context, not an answer
+	Block      string   `json:"block,omitempty"`    // a GOAL row: the stamp of the block it was read from
 }
 
 // GoalNeed is what one lead's GOAL block asks of the owner ("Needs owner:", RULES 3.1) that the bus has not answered;
@@ -129,7 +131,7 @@ func SyncGoals(home string, now time.Time, read func() ([]GoalNeed, error)) (hel
 		changed := false
 		// a lead's text already on show (open), or answered at a time (an answer covers the ask until the lead writes
 		// its block again)
-		open, answered, repeated := map[[2]string]bool{}, map[[2]string]string{}, map[[2]string]bool{}
+		open, answered, repeated := map[[2]string]bool{}, map[[2]string]string{}, map[[2]string]string{}
 		for i := range q.Rows {
 			r := &q.Rows[i]
 			if r.Goal == "" {
@@ -146,12 +148,12 @@ func SyncGoals(home string, now time.Time, read func() ([]GoalNeed, error)) (hel
 			case Answered:
 				answered[k] = max(answered[k], r.AnsweredAt)
 			case Repeat:
-				repeated[k] = true // the lead was told the answer once; a rewrite of its block tells it no more
+				repeated[k] = max(repeated[k], r.Block) // this block was answered back once; a new block may ask again
 			}
 		}
 		for _, n := range needs {
 			k := [2]string{n.Lead, n.Text}
-			if n.Text == "" || n.Unread != "" || open[k] || answered[k] >= n.Stamp || repeated[k] {
+			if n.Text == "" || n.Unread != "" || open[k] || answered[k] >= n.Stamp || repeated[k] >= n.Stamp {
 				continue
 			}
 			if by := shown(q, from(n.Lead), n.Stamp); by != "" {
@@ -170,6 +172,7 @@ func SyncGoals(home string, now time.Time, read func() ([]GoalNeed, error)) (hel
 				r.Detail = n.Detail()
 			}
 			r.Asked, r.AskedAt = askedOn(q, n.Lead)
+			r.Block = n.Stamp
 			r.Carried = r.Asked != ""
 			markRepeat(q, &r) // asked again after the owner answered it: the lead is told the answer
 			q.Rows = append(q.Rows, r)
@@ -728,9 +731,10 @@ func syncLocked(home string, now time.Time) (*Queue, error) {
 	return q, tell(home, now, q)
 }
 
-// markRepeat makes r a Repeat of the newest row of its asker that the owner answered (byOwner: a row Crius closed
-// itself, such as "settled: duplicate", decided nothing), at or before r opened, with the
-// same question (norm); false when there is none.
+// markRepeat makes r a Repeat of the newest row of its asker with the same question (norm) that the owner answered
+// (byOwner: a row Crius closed itself, such as "settled: duplicate", decided nothing) at or before r opened, when that
+// answer is less than repeatWindow old. An older answer only goes on r as Earlier, and r opens. False when r is no
+// repeat.
 func markRepeat(q *Queue, r *Row) bool {
 	k := norm(question(*r))
 	if k == "" || r.Opened == "" {
@@ -750,9 +754,19 @@ func markRepeat(q *Queue, r *Row) bool {
 	if o == nil {
 		return false
 	}
+	at, err1 := time.ParseInLocation(stamp, o.AnsweredAt, time.Local)
+	asked, err2 := time.ParseInLocation(stamp, r.Opened, time.Local)
+	if err1 != nil || err2 != nil || asked.Sub(at) >= repeatWindow {
+		// the same words a day later may be a new event ("env004 down since 12-12"): the owner sees it again
+		r.Earlier = "you answered on " + o.AnsweredAt + ": " + o.Answer
+		return false
+	}
 	r.State, r.RepeatOf, r.Answer, r.AnsweredAt, r.AnsweredBy = Repeat, o.ID, o.Answer, o.AnsweredAt, o.AnsweredBy
 	return true
 }
+
+// repeatWindow is how long an owner's answer refuses the same question again (lead decision, review 2 of B6).
+const repeatWindow = 24 * time.Hour
 
 // question is what a row asks: its Do, else its title.
 func question(r Row) string {
@@ -764,9 +778,10 @@ func question(r Row) string {
 
 var (
 	normDateRe = regexp.MustCompile(`\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d)?Z?)?|\b\d\d-\d\d\b|\b\d{1,2}:\d\d\b`)
-	// clearRe opens the text of an asker's tagged line that clears its row (the asker's own words on the live bus:
-	// "[queue q156] no longer holds: …")
-	clearRe = regexp.MustCompile(`(?i)^(?:no longer (?:holds|needed|blocks|blocked|asks?)|not needed|unblocked|resolved|withdraw(?:n|s)?|cancel(?:led|s)?)\b`)
+	// clearRe is the text of an asker's tagged line that clears its row: a whole clearing phrase, then the end, ":" or
+	// " - " (the asker's own words on the live bus: "[queue q156] no longer holds: …"). "unblocked partly, still need
+	// X" clears nothing.
+	clearRe = regexp.MustCompile(`(?i)^(?:no longer (?:holds|needed|blocks|blocked|asks?)|not needed|unblocked|resolved|withdrawn|withdraws|withdraw|cancelled|cancels|cancel)(?:\s*$|\s*:|\s+[-—]\s)`)
 )
 
 // norm is a question as two asks are compared: lower case, dates, times and a "[queue qN]" tag out, punctuation as
@@ -784,9 +799,10 @@ func norm(s string) string {
 
 // tell posts the earlier answer of every Repeat row not told yet to its asker, on the log it asked on (a GOAL repeat:
 // the lead's project log), as a Crius ANSWER line whose "[queue qN]" tag is not at the start, so it answers no row.
-// Each row is saved as told right after its line is written, so a later failure never posts it twice. A post the bus
-// refuses is final: Told says "not told: …" (a log that is a copy of another machine's bus gets it on crius.log instead)
-// and list shows it, so one row never stops every read. Any other failure is an error, tried again on the next read.
+// Each row is saved as "telling <time>" before its line is written and as told after, so no failure ever posts it
+// twice: a row left "telling" (the save after the post failed) is listed as untold, never posted again. A post that
+// fails is final too: Told says "not told: …" and list shows it, so the 5-s list read never fails on a post (a log that
+// is a copy of another machine's bus gets the line on crius.log instead). Only a failed save is an error.
 func tell(home string, now time.Time, q *Queue) error {
 	for i := range q.Rows {
 		r := &q.Rows[i]
@@ -816,22 +832,20 @@ func tell(home string, now time.Time, q *Queue) error {
 		line, err := store.FormatLine("ANSWER", "crius", "lead", head+ans+tail, to, now)
 		told := localStamp(now)
 		if err == nil {
-			err = store.AppendLine(home, log, line)
+			r.Told = "telling " + told
+			if err := save(home, q); err != nil {
+				return err
+			}
+			err = appendLine(home, log, line)
 		}
 		if errors.Is(err, store.ErrRemoteCopy) && log != "crius" {
 			// the asker's log is a copy of another machine's bus: Crius's own bus has it, for Crius to relay
-			if err = store.AppendLine(home, "crius", line); err == nil {
+			if err = appendLine(home, "crius", line); err == nil {
 				told += " on crius.log (" + log + ".log is a remote copy)"
 			}
 		}
-		var refused *store.Refused
-		switch {
-		case err == nil:
-			r.Told = told
-		case errors.As(err, &refused):
+		if r.Told = told; err != nil {
 			r.Told = "not told: " + err.Error()
-		default:
-			return fmt.Errorf("telling %s the answer of %s: %w", to, r.RepeatOf, err)
 		}
 		if err := save(home, q); err != nil {
 			return err
@@ -1093,3 +1107,6 @@ func locked(home string, fn func() error) error {
 // so a time given in UTC (T3's updatedAt) compares right with the stamps of bus lines (12-06 01:01: a thread's ask at
 // 00:28 local read as 20:28 and was held by a NEED-OWNER answered hours before).
 func localStamp(t time.Time) string { return t.In(time.Local).Format(stamp) }
+
+// appendLine posts a line on a bus log; a test swaps it to make the write fail.
+var appendLine = store.AppendLine
