@@ -28,8 +28,8 @@ A piece of work is done only when all of these hold:
    readback: git log -1 demo/m3 (what a checker reads there)
    kind: small (optional: merge for code that merges, small by default)
    ```
-   crius-ingest files each such DONE as an item in record.db (the first word of `item` names it; the sender is its
-   builder) and closes it only on independent verdicts (1.4).
+   crius-ingest files each such DONE as an item in record.db (the first word of `item` with a letter and a digit, like M3, names it;
+   the sender is its builder) and closes it only on independent verdicts (1.4).
 4. **Checked by someone else.** QA, or Crius, re-runs the check on a clean checkout of that sha with real-shaped
    data before it is reported to the owner. A builder's own word never closes an item. With batch gates, the team's QA
    batch gate is that check and the lead merges on it; Crius does not re-run it (owner, 2026-10-25).

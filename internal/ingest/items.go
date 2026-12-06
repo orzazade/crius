@@ -29,6 +29,10 @@ func (r *runner) fileDone(tx *sql.Tx, key string, e event, text string) error {
 	if p == "" {
 		return nil
 	}
+	var filed int // a re-read DONE is filed already; its evidence file may be gone since
+	if err := tx.QueryRow("select count(*) from item_done where source = ?", key).Scan(&filed); err != nil || filed > 0 {
+		return err
+	}
 	got, _, err := evidence.Read(p)
 	if err == nil {
 		if problem := evidence.Problem(p, got); problem != "" {

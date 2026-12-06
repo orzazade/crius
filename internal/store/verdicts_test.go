@@ -171,3 +171,13 @@ func TestRecordAcceptOfAMergeItemWithoutThreeCheckersIsRefused(t *testing.T) {
 		t.Fatalf("want refused, got %v", err)
 	}
 }
+
+// The project's own name is no item word: it would match every line that mentions the project.
+func TestTheItemWordIsTheFirstWordWithALetterAndADigit(t *testing.T) {
+	for in, want := range map[string]string{"B4 export button": "B4", "crius-next B1+B3 (score, gate)": "B1+B3",
+		"(F-118) done": "F-118", "demo#4": "demo#4", "export button": ""} {
+		if got := ItemWord(in); got != want {
+			t.Errorf("ItemWord(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

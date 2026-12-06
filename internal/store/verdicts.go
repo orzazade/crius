@@ -68,16 +68,21 @@ func Independent(sender string) bool {
 
 var wordTrim = "()[]{}.,;:'\"`"
 
-// ItemWord is the word an evidence `item` value names its item by: its first word, without punctuation around it.
+// ItemWord is the word an evidence `item` value names its item by: its first word with a letter and a digit (a row id
+// like M3, F-118 or demo#4, RULES §3.1), without punctuation around it; "" when it has none. A plain word such as the
+// project's name would match every line that mentions it.
 func ItemWord(item string) string {
-	f := strings.Fields(item)
-	if len(f) == 0 {
-		return ""
+	for _, f := range strings.Fields(item) {
+		f = strings.Trim(f, wordTrim)
+		if itemWordRe.MatchString(f) && strings.ContainsAny(f, "0123456789") &&
+			strings.ContainsFunc(f, func(c rune) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }) {
+			return f
+		}
 	}
-	return strings.Trim(f[0], wordTrim)
+	return ""
 }
 
-var itemWordRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._#-]*$`)
+var itemWordRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._#+-]*$`)
 
 // FileDone files the item a DONE names, once per DONE line: the first DONE for an evidence item word in a project opens
 // it (or fills an item opened by hand when the word is its id), a later one moves it to the newer sha.
@@ -86,8 +91,8 @@ func FileDone(ctx context.Context, q execer, in DoneInput) (string, error) {
 	switch {
 	case !Slug.MatchString(in.Project):
 		return "", refused("bad project slug %q", in.Project)
-	case !itemWordRe.MatchString(word):
-		return "", refused("evidence item %q names no item word", in.Item)
+	case word == "":
+		return "", refused("evidence item %q has no word with a letter and a digit (like M3 or F-118) to name it", in.Item)
 	case !hexRe.MatchString(in.Sha):
 		return "", refused("sha %q is no git sha", in.Sha)
 	case in.Gate != GateSmall && in.Gate != GateMerge:

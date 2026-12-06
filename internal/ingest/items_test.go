@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -136,5 +137,19 @@ func TestReIngestAddsNoRows(t *testing.T) {
 	x.run()
 	if got := count(); got != first {
 		t.Fatalf("after re-ingest %s, want %s", got, first)
+	}
+}
+
+func TestAReReadDoneWhoseEvidenceIsGoneKeepsItsItemAndWarnsNothing(t *testing.T) {
+	x := newIC(t, cfg{})
+	x.busItem("")
+	x.run()
+	if err := os.Remove(filepath.Join(x.root, "ev-b4.txt")); err != nil {
+		t.Fatal(err)
+	}
+	x.q("update coverage set sha = 'old' where source = 'bus'")
+	st := x.run()
+	if st.DoneNoItem != 0 || x.one("select count(*) from item") != "1" {
+		t.Fatalf("DoneNoItem %d, warnings %v", st.DoneNoItem, st.Warnings)
 	}
 }
