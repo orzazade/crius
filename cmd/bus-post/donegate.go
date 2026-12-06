@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 )
 
 // The DONE evidence gate: a project named in <home>/state/done-gate.projects (one name per line, # comments) posts a
@@ -25,19 +26,31 @@ var (
 
 const evidenceMax = 64 << 10
 
-// gatedProjects reads the gate list; a missing file is an empty list. It is stat'ed first: opening a FIFO would block.
+var errNotRegular = errors.New("is not a regular file")
+
+// readSmall reads the first 64 KB of a regular file. It opens with O_NONBLOCK, so a FIFO never blocks the open, and
+// checks the file it opened (not a path that could change between a stat and the open).
+func readSmall(p string) ([]byte, error) {
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s %w", p, errNotRegular)
+	}
+	return io.ReadAll(io.LimitReader(f, evidenceMax))
+}
+
+// gatedProjects reads the gate list (its first 64 KB); a missing file is an empty list.
 func gatedProjects(home string) (map[string]bool, error) {
-	p := filepath.Join(home, "state", "done-gate.projects")
-	info, err := os.Stat(p)
+	b, err := readSmall(filepath.Join(home, "state", "done-gate.projects"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
-	}
-	if err == nil && !info.Mode().IsRegular() {
-		err = fmt.Errorf("%s is not a regular file", p)
-	}
-	var b []byte
-	if err == nil {
-		b, err = os.ReadFile(p)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("could not read the DONE gate list: %v", err)
@@ -74,22 +87,13 @@ func checkDoneEvidence(home, project, text string, warn io.Writer) error {
 		return why("the text names no evidence: <path>")
 	}
 	p := expand(strings.TrimRight(m[1], ").,;")) // a path that ends a sentence or a bracket
-	info, err := os.Stat(p)                      // before Open: opening a FIFO would block
+	b, err := readSmall(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return why("no evidence file at %s", p)
 	}
-	if err != nil {
-		return why("could not read %s: %v", p, err)
+	if errors.Is(err, errNotRegular) {
+		return why("%v", err)
 	}
-	if !info.Mode().IsRegular() {
-		return why("%s is not a regular file", p)
-	}
-	f, err := os.Open(p)
-	if err != nil {
-		return why("could not read %s: %v", p, err)
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, evidenceMax))
 	if err != nil {
 		return why("could not read %s: %v", p, err)
 	}

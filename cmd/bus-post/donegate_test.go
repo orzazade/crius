@@ -212,3 +212,12 @@ func TestAFIFOGateListWarnsAndNeverHangs(t *testing.T) {
 		t.Fatal("bus-post hung opening a FIFO gate list")
 	}
 }
+
+// Follow-up P3-1: the gate list is read like the evidence file, no further than 64 KB.
+func TestTheGateListIsReadNoFurtherThan64KB(t *testing.T) {
+	_, log := gateHome(t, strings.Repeat("# filler line\n", 64<<10/14+1)+"demo\n")
+	rc, errs := postDone(t, log, "demo:build", "M3 done")
+	if rc != 0 || !strings.Contains(busText(t, log), " DONE demo:build -> demo:lead — M3 done") {
+		t.Fatalf("a name past 64 KB of the gate list must not gate: rc %d, %s", rc, errs)
+	}
+}
