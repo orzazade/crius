@@ -175,17 +175,16 @@ func (r *runner) insertSample(tx *sql.Tx, key, host string, l quota.Line) error 
 	return err
 }
 
-// ingestHostQuota files the samples of every other machine's spool copy (spool/hosts/<host>.jsonl, kept by the
-// sign-in sweep: quota.SaveHostSpool) as `quota` rows of that host, so the store holds every machine's week. Their
-// sessions ran elsewhere, so no account_seen rows.
+// ingestHostQuota files the samples of the other machines' spool copies (spool/hosts/<host>.jsonl of each
+// quota.RemoteHosts, kept by the sign-in sweep: quota.SaveHostSpool) as `quota` rows of that host, so the store holds
+// every machine's week. Only the swept machines: a stray copy (a mac.jsonl) would double the Mac's rows. Their sessions
+// ran elsewhere, so no account_seen rows. A machine with no copy yet files nothing; HostLines says so where it is read.
 func (r *runner) ingestHostQuota() {
-	paths, err := filepath.Glob(filepath.Join(r.home, "spool", "hosts", "*.jsonl"))
-	if err != nil {
-		r.warn(true, "cannot list host spool copies: %v", err)
-		return
-	}
-	for _, path := range paths {
-		host := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	for _, host := range quota.RemoteHosts {
+		path := quota.HostSpoolPath(r.home, host)
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err := r.inTx(func(tx *sql.Tx) error { return r.hostQuotaFile(tx, host, path) }); err != nil {
 			r.warn(true, "cannot ingest %s: %v", path, err)
 		}

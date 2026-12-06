@@ -145,3 +145,18 @@ func TestASlidHostCopyIsReadOnFromItsLastLine(t *testing.T) {
 		t.Fatalf("rows: %s", got)
 	}
 }
+
+// Only the machines the sweep copies (quota.RemoteHosts) are read: a stray copy in spool/hosts/ (a mac.jsonl, a
+// machine no longer swept) files nothing, so it cannot double the Mac's rows.
+func TestOnlyTheSweptMachinesCopiesAreFiled(t *testing.T) {
+	x := quotaCase(t)
+	reset := qNow.Add(48 * time.Hour)
+	mac := loginAt("aaaa1111bbbb", qNow.Add(-50*time.Minute), 30, reset)
+	x.spool(mac)
+	x.hostCopy("mac", mac)
+	x.hostCopy("legion", loginAt("aaaa1111bbbb", qNow.Add(-40*time.Minute), 55, reset))
+	x.run()
+	if got := x.quotaByHost(); got != "legion=1 mac=1" {
+		t.Fatalf("rows per host: %s", got)
+	}
+}
