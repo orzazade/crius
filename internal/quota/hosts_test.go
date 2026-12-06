@@ -2,6 +2,7 @@ package quota
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -93,5 +94,23 @@ func TestWithLinesGivesTheSweepsWeek(t *testing.T) {
 	// A remote line from the week that has reset adds nothing: still unknown.
 	if v := store.WithLines([]Line{mk(now.Add(-7*24*time.Hour-time.Hour), "c07a2a080f26", 99, gone)}, nil).Account("c07a2a080f26"); v.Ended.IsZero() {
 		t.Fatalf("a reading from before the reset is unknown, got 7d %v reset %v", v.SevenPct, v.Reset)
+	}
+}
+
+// A copy line of the same second as the host's newest stored row may not be filed yet (two lines in one second, the
+// second copied after the ingest): WithHosts counts it rather than drop it until the next ingest.
+func TestWithHostsKeepsALineOfTheNewestFiledSecond(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 11, 21, 2, 0, 0, 0, time.UTC)
+	at := now.Add(-10 * time.Minute)
+	line := `{"ts":"` + at.Format(time.RFC3339) + `","kind":"change","session":"s1","login":"c07a2a080f26","rl":true,"seven_pct":96,"seven_reset":` +
+		strconv.FormatInt(now.Add(12*time.Hour).Unix(), 10) + `,"responded":true}` + "\n"
+	if err := SaveHostSpool(home, "legion", []byte(line), nil, now); err != nil {
+		t.Fatal(err)
+	}
+	r := &Report{Now: now, filed: map[string]time.Time{"legion": at}}
+	got, _, _ := r.WithHosts(home, nil)
+	if v := got.Account("c07a2a080f26"); v == nil || v.SevenPct != 96 {
+		t.Fatalf("the line of the newest filed second is dropped: %+v", v)
 	}
 }

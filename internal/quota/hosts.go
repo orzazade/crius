@@ -157,15 +157,16 @@ func ParseSpool(b []byte) (out []Line, bad int) {
 // WithHosts is r read with the other machines' week (HostLines of RemoteHosts at r.Now, then WithLines): the one reading
 // Pick, the PAUSE guard and quota --room take (11-21: the guard and --room read the Mac's store alone and said room for
 // an account at 96% on the Legion). crius-ingest files each copy into the store (B2), so r holds a machine's lines up to
-// its last ingest; only the copy's lines after its newest stored row are added, never one twice, and the copy's newest
-// lines count before the next ingest. notes and blind are HostLines'.
+// its last ingest; only the copy's lines from the second of its newest stored row on are added (that second again, as
+// it may hold a line not filed yet; a repeat changes no figure), so the copy's newest lines count before the next
+// ingest. notes and blind are HostLines'.
 func (r *Report) WithHosts(home string, as *Accounts) (rep *Report, notes, blind []string) {
 	var lines []Line
 	for _, h := range RemoteHosts {
 		ls, n, b := HostLines(home, []string{h}, r.Now)
 		notes, blind = append(notes, n...), append(blind, b...)
 		for _, l := range ls {
-			if ts, err := parseTS(l.TS); err != nil || ts.Truncate(time.Second).After(r.filed[h]) { // stored to the second
+			if ts, err := parseTS(l.TS); err != nil || !ts.Truncate(time.Second).Before(r.filed[h]) { // stored to the second; that second may hold an unfiled line
 				lines = append(lines, l)
 			}
 		}
