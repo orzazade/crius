@@ -194,7 +194,7 @@ func (r *runner) ingestHostQuota() {
 // hostQuotaFile reads one host copy from where the last read ended. The sweep rewrites the copy whole each run (a new
 // file; a tail that slides once the remote spool passes its line limit), so a byte offset alone says nothing: the
 // cursor keeps the hash of the last line read (sha), and the read goes on after that line wherever it now sits (the
-// newest such line). Only a copy without it (the remote spool replaced or cut past it) is read from its start, its
+// first such line). Only a copy without it (the remote spool replaced or cut past it) is read from its start, its
 // bad lines warned about again. A row's key is its host and content, never its place, so a re-read adds nothing.
 func (r *runner) hostQuotaFile(tx *sql.Tx, host, path string) error {
 	c, err := getCursor(tx, "quota-host", path)
@@ -230,15 +230,20 @@ func (r *runner) hostQuotaFile(tx *sql.Tx, host, path string) error {
 	return saveCursor(tx, "quota-host", path, next, n)
 }
 
-// afterLine is where the newest complete line of b whose sha1 is sha ends; 0 when b holds no such line.
+// afterLine is where the first complete line of b whose sha1 is sha ends; 0 when b holds no such line. The first, not
+// the newest: a later line of the same bytes would skip the lines between for good, while a re-read of them is free
+// (rows are keyed by content).
 func afterLine(b []byte, sha string) int64 {
-	end := bytes.LastIndexByte(b, '\n') + 1 // a last line without its newline is not read yet
-	for end > 0 {
-		start := bytes.LastIndexByte(b[:end-1], '\n') + 1
+	for start := 0; start < len(b); {
+		i := bytes.IndexByte(b[start:], '\n')
+		if i < 0 {
+			break // a last line without its newline is not read yet
+		}
+		end := start + i + 1
 		if sha1Hex(b[start:end]) == sha {
 			return int64(end)
 		}
-		end = start
+		start = end
 	}
 	return 0
 }

@@ -160,3 +160,24 @@ func TestOnlyTheSweptMachinesCopiesAreFiled(t *testing.T) {
 		t.Fatalf("rows per host: %s", got)
 	}
 }
+
+// A copy whose last line read comes again later (L, A, B, L' with L' the same bytes as L) is read on from the first
+// L: A and B are filed, not skipped for good. A re-read of what follows adds nothing (rows are keyed by content).
+func TestARepeatedLastLineDoesNotSkipTheLinesBetween(t *testing.T) {
+	x := quotaCase(t)
+	reset := qNow.Add(48 * time.Hour)
+	l := loginAt("aaaa1111bbbb", qNow.Add(-40*time.Minute), 55, reset)
+	a := loginAt("aaaa1111bbbb", qNow.Add(-30*time.Minute), 56, reset)
+	b := loginAt("aaaa1111bbbb", qNow.Add(-20*time.Minute), 57, reset)
+	x.hostCopy("legion", l)
+	x.run()
+	x.hostCopy("legion", l, a, b, l)
+	x.run()
+	if got := x.quotaByHost(); got != "legion=3" {
+		t.Fatalf("the lines between the repeated line are skipped: %s", got)
+	}
+	x.run()
+	if got := x.quotaByHost(); got != "legion=3" {
+		t.Fatalf("a re-read adds nothing: %s", got)
+	}
+}
