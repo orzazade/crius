@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -12,13 +13,17 @@ import (
 
 // The DONE evidence gate: a project named in <home>/state/done-gate.projects (one name per line, # comments) posts a
 // DONE only when its text names an evidence file (`evidence: <path>`) that holds a non-empty line for each key below,
-// exit 0 and a git sha. A missing list gates no project: the gate is turned on one project at a time. Other projects'
-// DONE lines are posted as before (aa1a93da).
+// exit 0 and a git sha. A missing list gates no project: the gate is turned on one project at a time; a list that
+// cannot be read gates none either, with a warning, so a broken list never blocks every DONE. Names match in any case.
+// The evidence must be a regular file; only its first 64 KB are read. Other projects' DONE lines are posted as before
+// (aa1a93da).
 
 var (
 	evidenceKeys = []string{"item", "sha", "test", "counts", "exit", "where", "readback"}
 	evidenceRe   = regexp.MustCompile(`(?:^|\s)evidence:\s*((?:~/|/)[^\s,;·]+)`)
 )
+
+const evidenceMax = 64 << 10
 
 // gatedProjects reads the gate list; a missing file is an empty list.
 func gatedProjects(home string) (map[string]bool, error) {
@@ -32,18 +37,23 @@ func gatedProjects(home string) (map[string]bool, error) {
 	gated := map[string]bool{}
 	for _, l := range strings.Split(string(b), "\n") {
 		l, _, _ = strings.Cut(l, "#")
-		if l = strings.TrimSpace(l); l != "" {
+		if l = strings.ToLower(strings.TrimSpace(l)); l != "" {
 			gated[l] = true
 		}
 	}
 	return gated, nil
 }
 
-// checkDoneEvidence gives why a DONE from project with text may not be posted, or nil.
-func checkDoneEvidence(home, project, text string) error {
+// checkDoneEvidence gives why a DONE from project with text may not be posted, or nil. A gate list it cannot read is
+// a warning on warn, not a refusal.
+func checkDoneEvidence(home, project, text string, warn io.Writer) error {
 	gated, err := gatedProjects(home)
-	if err != nil || !gated[project] {
-		return err
+	if err != nil {
+		fmt.Fprintf(warn, "bus-post: warning: %v; no project is gated\n", err)
+		return nil
+	}
+	if !gated[strings.ToLower(project)] {
+		return nil
 	}
 	fix := fmt.Sprintf("put `evidence: <absolute or ~/ path>` in the text, the file holding one `key: value` line each "+
 		"for %s (exit 0, sha 7-40 lower-case hex)", strings.Join(evidenceKeys, ", "))
@@ -55,11 +65,23 @@ func checkDoneEvidence(home, project, text string) error {
 	if m == nil {
 		return why("the text names no evidence: <path>")
 	}
-	p := expand(m[1])
-	b, err := os.ReadFile(p)
+	p := expand(strings.TrimRight(m[1], ").,;")) // a path that ends a sentence or a bracket
+	info, err := os.Stat(p)                      // before Open: opening a FIFO would block
 	if errors.Is(err, fs.ErrNotExist) {
 		return why("no evidence file at %s", p)
 	}
+	if err != nil {
+		return why("could not read %s: %v", p, err)
+	}
+	if !info.Mode().IsRegular() {
+		return why("%s is not a regular file", p)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return why("could not read %s: %v", p, err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, evidenceMax))
 	if err != nil {
 		return why("could not read %s: %v", p, err)
 	}

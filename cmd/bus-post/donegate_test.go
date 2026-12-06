@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -132,4 +133,51 @@ func TestCommentsInTheGateListGateNothing(t *testing.T) {
 	if rc != 2 || !strings.Contains(errs, "a DONE from other needs evidence") {
 		t.Fatal(rc, errs)
 	}
+}
+
+// Review P2-1: a gate list that exists but cannot be read gates nothing, with one warning; it never blocks DONEs.
+func TestAnUnreadableGateListWarnsAndGatesNothing(t *testing.T) {
+	home, log := gateHome(t, "")
+	if err := os.MkdirAll(filepath.Join(home, "state", "done-gate.projects"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rc, errs := postDone(t, log, "demo:build", "M3 done")
+	if rc != 0 || !strings.Contains(busText(t, log), " DONE demo:build -> demo:lead — M3 done") {
+		t.Fatal(rc, errs, busText(t, log))
+	}
+	if strings.Count(errs, "bus-post: warning: could not read the DONE gate list") != 1 {
+		t.Fatalf("want one warning, got:\n%s", errs)
+	}
+}
+
+// Review P3: gate list entries are matched in any case.
+func TestAGateListEntryInUpperCaseGates(t *testing.T) {
+	_, log := gateHome(t, "Demo\n")
+	rc, errs := postDone(t, log, "demo:build", "M3 done")
+	wantRefused(t, log, rc, errs, "names no evidence:")
+}
+
+// Review P3: an evidence path written in prose keeps no trailing ")", ".", "," or ";".
+func TestAnEvidencePathEndingASentenceIsRead(t *testing.T) {
+	home, log := gateHome(t, "demo\n")
+	p := evidence(t, home, goodEvidence)
+	rc, errs := postDone(t, log, "demo:build", "M3 done (see evidence: "+p+").")
+	if rc != 0 {
+		t.Fatal(rc, errs)
+	}
+}
+
+// Review P3: the evidence must be a regular file, read no further than 64 KB.
+func TestEvidenceMustBeASmallRegularFile(t *testing.T) {
+	home, log := gateHome(t, "demo\n")
+	dir := filepath.Join(home, "evidence", "dir")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rc, errs := postDone(t, log, "demo:build", "M3 done evidence: "+dir)
+	wantRefused(t, log, rc, errs, dir+" is not a regular file")
+
+	p := evidence(t, home, strings.Repeat("filler line\n", 64<<10/12+1)+goodEvidence)
+	rc, errs = postDone(t, log, "demo:build", "M3 done evidence: "+p)
+	wantRefused(t, log, rc, errs, "lacks item, sha, test, counts, exit, where, readback")
 }

@@ -14,9 +14,10 @@ A piece of work is done only when all of these hold:
    into an integration branch after their own tests and a quick QA check, and one batch gate (full suites, demo sweep, one
    deep review of the batch diff) runs every 6-8 items or 3 hours; main moves to the gated sha (owner, 2026-10-25).
 3. **Proof in the DONE line.** The bus line names the item, the commit sha, the test command and its counts.
-   A DONE without that is a claim, not done. For a project listed in `~/.crius/state/done-gate.projects` (one name
-   per line, `#` comments; no file means no project), bus-post refuses a DONE whose text has no `evidence: <path>`
-   (absolute or `~/…`) naming a file with a non-empty line for each key, `exit: 0` and a 7-40 hex sha:
+   A DONE without that is a claim, not done. For a project listed in `$CRIUS_HOME/state/done-gate.projects` (default
+   `~/.crius`; one name per line, any case, `#` comments; no file, or one that cannot be read, means no project),
+   bus-post refuses a DONE whose text has no `evidence: <path>` (absolute or `~/…`) naming a regular file whose first
+   64 KB hold a non-empty line for each key, `exit: 0` and a 7-40 hex sha:
    ```
    item: M3 export button
    sha: 71c4164
