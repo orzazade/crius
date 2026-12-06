@@ -58,6 +58,7 @@ type output struct {
 	Rows        []Row       `json:"rows"`
 	Quota       []WeekQuota `json:"quota_per_week,omitempty"`
 	TokensNote  string      `json:"tokens_note"`
+	LongCtxNote string      `json:"long_ctx_note"`
 	QuotaNote   string      `json:"quota_note"`
 	StatusNote  string      `json:"owner_status_questions"`
 	Unprojected int64       `json:"tokens_with_no_project"`
@@ -74,14 +75,17 @@ func Report(home string, o Options, w io.Writer) error {
 
 	db, note := openRecord(home)
 	if db == nil {
-		out.TokensNote, out.QuotaNote = note, note
+		out.TokensNote, out.QuotaNote, out.LongCtxNote = note, note, note
 	} else {
 		defer db.Close()
 		out.TokensNote = "input + output + cache read + cache write tokens, by the project the quota report files each session under"
 		rows, out.Unprojected, err = addTokens(home, db, rows)
 		if err != nil {
 			out.TokensNote = "n/a: " + err.Error()
+			out.LongCtxNote = out.TokensNote
 		} else {
+			out.LongCtxNote = fmt.Sprintf("%% of each row's list-price $ in requests whose context (input + cache read + cache write)"+
+				" is above %dK; n/a when the row has no priced request", CtxAbove/1000) + note
 			n := 0
 			for _, w := range rows {
 				if w.Tokens == nil && (w.Dones > 0 || w.Checks() > 0) {
@@ -160,10 +164,63 @@ func openAs(path, query string) (*sql.DB, error) {
 	return db, nil
 }
 
-// addTokens adds each request's tokens to its project's row of the request's ISO week (local time), adding rows for
-// projects with spend and no bus line that week. Requests with no project are summed apart.
-func addTokens(home string, db *sql.DB, rows []Row) ([]Row, int64, error) {
+// CtxAbove is the context (fresh input + cache read + cache write) above which a request's spend is long-context
+// spend (B7, small fresh sessions: about 80% of recorded spend was above it on 12-06; the target is under 40%).
+const CtxAbove = 100000
+
+// Spend is one project's requests in one ISO week (local time): their tokens, the list price of the priced ones, the
+// part of it in requests whose context is above CtxAbove, and how many had no list price.
+type Spend struct {
+	Tokens        int64
+	USD, AboveUSD float64
+	Unpriced      int
+}
+
+// Share is AboveUSD as a % of USD; false (n/a) when no request was priced.
+func (s Spend) Share() (float64, bool) {
+	if s.USD <= 0 {
+		return 0, false
+	}
+	return s.AboveUSD * 100 / s.USD, true
+}
+
+// SpendByWeek reads every request of record.db once, by "<ISO week> <project>" as the quota report files it; requests
+// with no project are under "<ISO week> " (an empty project). The digest and crius-score read the long-context share
+// from here.
+func SpendByWeek(home string, db *sql.DB) (map[string]*Spend, error) {
 	p, err := ingest.QuotaProjects(home)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]*Spend{}
+	err = quota.Requests(db, p, func(r quota.Request) {
+		k := Week(r.At.Local().Format("2006-01-02")) + " " + r.Project
+		if m[k] == nil {
+			m[k] = &Spend{}
+		}
+		s := m[k]
+		s.Tokens += r.Tokens
+		switch {
+		case r.USD == nil:
+			s.Unpriced++
+		case r.Ctx > CtxAbove:
+			s.USD += *r.USD
+			s.AboveUSD += *r.USD
+		default:
+			s.USD += *r.USD
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// addTokens adds each request's tokens, and the long-context share of its spend, to its project's row of the request's
+// ISO week (local time), adding rows for projects with spend and no bus line that week. Requests with no project are
+// summed apart.
+func addTokens(home string, db *sql.DB, rows []Row) ([]Row, int64, error) {
+	spend, err := SpendByWeek(home, db)
 	if err != nil {
 		return rows, 0, err
 	}
@@ -172,23 +229,19 @@ func addTokens(home string, db *sql.DB, rows []Row) ([]Row, int64, error) {
 		m[rows[i].Week+" "+rows[i].Project] = &rows[i]
 	}
 	var none int64
-	err = quota.Tokens(db, p, func(project string, at time.Time, n int64) {
+	for k, s := range spend {
+		wk, project, _ := strings.Cut(k, " ")
 		if project == "" {
-			none += n
-			return
+			none += s.Tokens
+			continue
 		}
-		wk := Week(at.Local().Format("2006-01-02"))
-		k := wk + " " + project
 		if m[k] == nil {
 			m[k] = &Row{Week: wk, Project: project, Kinds: map[string]int{}}
 		}
-		if m[k].Tokens == nil {
-			m[k].Tokens = new(int64)
+		m[k].Tokens = &s.Tokens
+		if v, ok := s.Share(); ok {
+			m[k].LongCtx = &v
 		}
-		*m[k].Tokens += n
-	})
-	if err != nil {
-		return rows, 0, err
 	}
 	return sorted(m), none, nil
 }
@@ -319,6 +372,7 @@ func text(w io.Writer, o output, haveDB bool) error {
 	if o.Unprojected > 0 {
 		fmt.Fprintf(w, "tokens with no project (not in any row): %s\n", toks(o.Unprojected))
 	}
+	fmt.Fprintf(w, "ctx>100K$: %s\n", o.LongCtxNote)
 	fmt.Fprintf(w, "quota: %s\n", o.QuotaNote)
 	fmt.Fprintf(w, "status questions: %s\n", o.StatusNote)
 
@@ -342,18 +396,21 @@ func text(w io.Writer, o output, haveDB bool) error {
 				fmt.Fprintf(w, "  quota %.0f%%, per checked result %s", q.Pct, per)
 			}
 			fmt.Fprintln(w)
-			fmt.Fprintln(tw, "project\tdone\tchecked\tshare\tchecks\tcrius\tteam-qa\tticket\tgate\ttokens\ttok/check\tasks\tescapes\t")
+			fmt.Fprintln(tw, "project\tdone\tchecked\tshare\tchecks\tcrius\tteam-qa\tticket\tgate\ttokens\ttok/check\tasks\tescapes\tctx>100K$\t")
 		}
-		tk, per := "n/a", "n/a"
+		tk, per, long := "n/a", "n/a", "n/a"
 		if tokensOK && r.Tokens != nil {
 			tk, per = toks(*r.Tokens), "-"
+			if r.LongCtx != nil {
+				long = fmt.Sprintf("%.1f%%", *r.LongCtx)
+			}
 			if c := r.Checks(); c > 0 {
 				per = toks(*r.Tokens / int64(c))
 			}
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%d\t%d\t\n", r.Project, r.Dones, r.Checked,
+		fmt.Fprintf(tw, "%s\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%d\t%d\t%s\t\n", r.Project, r.Dones, r.Checked,
 			pct(r.Checked, r.Dones), r.Checks(), r.Kinds["crius"], r.Kinds["team-qa"], r.Kinds["ticket"], r.Kinds["gate"],
-			tk, per, r.OwnerAsks, r.Escapes)
+			tk, per, r.OwnerAsks, r.Escapes, long)
 	}
 	return tw.Flush()
 }

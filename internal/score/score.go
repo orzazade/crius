@@ -621,7 +621,8 @@ type Row struct {
 	Kinds     map[string]int `json:"checks"`        // checked results by kind
 	OwnerAsks int            `json:"owner_asks"`
 	Escapes   int            `json:"escapes"`
-	Tokens    *int64         `json:"tokens"` // filled by Report from record.db; nil: it holds no request of the team that week
+	Tokens    *int64         `json:"tokens"`                  // filled by Report from record.db; nil: it holds no request of the team that week
+	LongCtx   *float64       `json:"spend_pct_ctx_over_100k"` // % of the list-price spend in requests above CtxAbove context; nil: n/a
 }
 
 // Checks is the row's checked results.
