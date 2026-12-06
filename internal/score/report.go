@@ -224,6 +224,12 @@ func addTokens(home string, db *sql.DB, rows []Row) ([]Row, int64, error) {
 	if err != nil {
 		return rows, 0, err
 	}
+	rows, none := fillTokens(rows, spend)
+	return rows, none, nil
+}
+
+// fillTokens is addTokens on spend already read.
+func fillTokens(rows []Row, spend map[string]*Spend) ([]Row, int64) {
 	m := map[string]*Row{}
 	for i := range rows {
 		m[rows[i].Week+" "+rows[i].Project] = &rows[i]
@@ -244,7 +250,7 @@ func addTokens(home string, db *sql.DB, rows []Row) ([]Row, int64, error) {
 		}
 		m[k].Unpriced = s.Unpriced
 	}
-	return sorted(m), none, nil
+	return sorted(m), none
 }
 
 func weekQuota(db *sql.DB, rows []Row) ([]WeekQuota, error) {
@@ -321,7 +327,8 @@ func pct(a, b int) string {
 	return fmt.Sprintf("%.1f%%", float64(a)*100/float64(b))
 }
 
-func toks(n int64) string {
+// Toks is a token count short: 950, 12k, 3.4M, 1.25G.
+func Toks(n int64) string {
 	switch {
 	case n >= 1e9:
 		return fmt.Sprintf("%.2fG", float64(n)/1e9)
@@ -371,7 +378,7 @@ func text(w io.Writer, o output, haveDB bool) error {
 	fmt.Fprintf(w, "bus lines dated but not in the bus grammar, not read: %d\n", t.Skipped)
 	fmt.Fprintf(w, "tokens: %s\n", o.TokensNote)
 	if o.Unprojected > 0 {
-		fmt.Fprintf(w, "tokens with no project (not in any row): %s\n", toks(o.Unprojected))
+		fmt.Fprintf(w, "tokens with no project (not in any row): %s\n", Toks(o.Unprojected))
 	}
 	fmt.Fprintf(w, "ctx>100K$: %s\n", o.LongCtxNote)
 	fmt.Fprintf(w, "quota: %s\n", o.QuotaNote)
@@ -401,7 +408,7 @@ func text(w io.Writer, o output, haveDB bool) error {
 		}
 		tk, per, long := "n/a", "n/a", "n/a"
 		if tokensOK && r.Tokens != nil {
-			tk, per = toks(*r.Tokens), "-"
+			tk, per = Toks(*r.Tokens), "-"
 			if r.LongCtx != nil {
 				long = fmt.Sprintf("%.1f%%", *r.LongCtx)
 				if r.Unpriced > 0 {
@@ -409,7 +416,7 @@ func text(w io.Writer, o output, haveDB bool) error {
 				}
 			}
 			if c := r.Checks(); c > 0 {
-				per = toks(*r.Tokens / int64(c))
+				per = Toks(*r.Tokens / int64(c))
 			}
 		}
 		fmt.Fprintf(tw, "%s\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%d\t%d\t%s\t\n", r.Project, r.Dones, r.Checked,

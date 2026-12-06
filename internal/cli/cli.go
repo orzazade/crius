@@ -29,6 +29,7 @@ import (
 	"github.com/orzazade/crius/internal/quota"
 	"github.com/orzazade/crius/internal/recall"
 	"github.com/orzazade/crius/internal/redact"
+	"github.com/orzazade/crius/internal/score"
 	"github.com/orzazade/crius/internal/scorecard"
 	"github.com/orzazade/crius/internal/sessionstate"
 	"github.com/orzazade/crius/internal/statelog"
@@ -838,6 +839,8 @@ func digestCmd(home string, now time.Time, write, printPath bool, stdout, stderr
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return exitError
 	}
+	w.at("scoreboard")
+	in.Board, in.BoardErr = score.ReadBoard(home)
 	w.at("build report")
 	r, err := digest.Build(db, in, now)
 	if err != nil {

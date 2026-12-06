@@ -69,11 +69,13 @@ type Result struct {
 	Vanished   int               // files gone between listing and reading a folder, skipped
 	BadEscapes int               // escapes.tsv rows whose date does not parse, not counted
 	Missing    map[string]string // source -> "no <path>" for a source that does not exist (bus, runs, tickets, transcripts, escapes, queue)
+	Active     map[string]bool   // "week project": the project sent a dated bus line that week, or one is in its bus log (see Count)
 }
 
 // line is one dated bus line; raw is the line as written.
 type line struct {
 	stamp, date, typ, sender, from, role, to, text, raw string
+	log, project                                        string // the bus log it is in; the sender's project, "" when none
 	toks                                                []string
 }
 
@@ -178,7 +180,7 @@ func readBus(home string) (lines []line, raw map[string][]string, skipped int, e
 				to = proj(rs[0])
 			}
 			lines = append(lines, line{stamp: l.Date + "T" + l.Time, date: l.Date, typ: l.Type, sender: sender, from: from,
-				role: l.Role, to: to, text: l.Text, raw: s, toks: tokens(l.Text)})
+				role: l.Role, to: to, text: l.Text, raw: s, toks: tokens(l.Text), log: name, project: l.Project})
 		}
 	}
 	// time order; within a minute by the whole line, as the research count's sort
@@ -347,12 +349,27 @@ type block struct {
 // scanTranscript scans the result of each Bash tool call whose command runs ticket-check or ticket-report, on the
 // result's local day.
 // Lines that are not JSON or not this shape are skipped: a transcript holds many kinds of line.
+// Only a line naming "ticket-" is decoded: a call that runs ticket-check or ticket-report names it in its command, and
+// a result that holds a pass holds "ticket-check <id>: N of N checks passed". Lines are read in place, copied only when
+// longer than the buffer. Decoding every tool line, each in a new copy, made this scan most of crius-score's time (B8:
+// 4 GB of transcripts, 15 s of the 20 s run; the run now takes about 5 s).
 func scanTranscript(f io.Reader, scan func(s, day string)) error {
 	runs := map[string]bool{} // tool_use ids of Bash calls running ticket-check
 	r := bufio.NewReaderSize(f, 1<<20)
+	var long []byte // a line longer than the buffer, gathered
+	inLong := false
 	for {
-		b, err := r.ReadBytes('\n')
-		if bytes.Contains(b, []byte(`"tool_use"`)) || bytes.Contains(b, []byte(`"tool_result"`)) {
+		b, err := r.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			long, inLong = append(long, b...), true
+			continue
+		}
+		if inLong {
+			long = append(long, b...)
+			b, inLong = long, false
+		}
+		if bytes.Contains(b, []byte("ticket-")) &&
+			(bytes.Contains(b, []byte(`"tool_use"`)) || bytes.Contains(b, []byte(`"tool_result"`))) {
 			var l transcriptLine
 			var blocks []block
 			if json.Unmarshal(b, &l) == nil && json.Unmarshal(l.Message.Content, &blocks) == nil {
@@ -369,6 +386,7 @@ func scanTranscript(f io.Reader, scan func(s, day string)) error {
 				}
 			}
 		}
+		long = long[:0]
 		if err == io.EOF {
 			return nil
 		}
@@ -409,7 +427,7 @@ func ticketProject(raw map[string][]string, ticket string) string {
 		}
 		c := 0
 		for _, s := range raw[name] {
-			if re.MatchString(s) {
+			if strings.Contains(s, ticket) && re.MatchString(s) { // the cheap test first: most lines name no ticket
 				c++
 			}
 		}
@@ -436,6 +454,18 @@ func Count(home string) (*Result, error) {
 	}
 	r := classify(lines, ps)
 	r.Passes, r.Skipped, r.Vanished = ps, skipped, vanished
+	r.Active = map[string]bool{}
+	// a team is active in a week when it sent a line (a sender with a project) or a line is in its own bus log: the keys
+	// the rows file DONEs, checks, passes and escapes under. crius.log and waits.log hold other teams' lines, as in
+	// ticketProject.
+	for _, l := range lines {
+		if l.project != "" {
+			r.Active[Week(l.date)+" "+l.project] = true
+		}
+		if l.log != "crius" && l.log != "waits" {
+			r.Active[Week(l.date)+" "+l.log] = true
+		}
+	}
 	r.Missing = map[string]string{}
 	for _, src := range []struct{ key, what, path string }{
 		{"bus", "bus dir ", filepath.Join(home, "bus")},

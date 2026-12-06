@@ -17,6 +17,7 @@ import (
 	"github.com/orzazade/crius/internal/quota"
 	"github.com/orzazade/crius/internal/recall"
 	"github.com/orzazade/crius/internal/redact"
+	"github.com/orzazade/crius/internal/score"
 	"github.com/orzazade/crius/internal/store"
 )
 
@@ -42,19 +43,22 @@ type Report struct {
 
 // Input is what a report is built from besides the store.
 type Input struct {
-	Leads  []ingest.Lead
-	Prev   Snapshot      // the last report's numbers
-	Since  time.Time     // the last report's time; zero: none
-	Quota  *quota.Report // built for now
-	Health *recall.Health
-	Digest string   // the combined waiter's digest file of routine bus lines; "": not counted
-	Lost   []string // entries of the last report's numbers that could not be read; each makes the report partial
+	Leads    []ingest.Lead
+	Prev     Snapshot      // the last report's numbers
+	Since    time.Time     // the last report's time; zero: none
+	Quota    *quota.Report // built for now
+	Health   *recall.Health
+	Digest   string       // the combined waiter's digest file of routine bus lines; "": not counted
+	Lost     []string     // entries of the last report's numbers that could not be read; each makes the report partial
+	Board    *score.Board // the scoreboard numbers (crius-score); nil with BoardErr nil: no scoreboard section
+	BoardErr error        // why the board could not be read: the section says so and the report is partial
 }
 
 // Build makes the goal report (RULES 3.4, Crius 10-17 02:29): what needs the owner on top, the first marked; then per
 // lead the claimed % against the verified milestones, the change since the last report, the goal and the next
 // milestone. A lead with no GOAL block is LOST, a block outside the grammar UNREADABLE, a file that cannot be read an
 // ERROR, which also makes the report partial; each is its own line, and keeps its last numbers for the next report.
+// Then the scoreboard per team (B8, see scoreboard).
 // Then what the store saw since the last report, quota pace and health (design §8), each list at most 3 items. Over
 // 60 lines, the goal and next lines go first, from the last lead up; the rest stays.
 func Build(db *sql.DB, in Input, now time.Time) (*Report, error) {
@@ -182,6 +186,11 @@ func Build(db *sql.DB, in Input, now time.Time) (*Report, error) {
 		status = "partial"
 		reasons = append(reasons, "last report "+l+"; that lead is compared as a first report")
 	}
+	if in.BoardErr != nil {
+		status = "partial"
+		reasons = append(reasons, "scoreboard not read: "+in.BoardErr.Error())
+	}
+	board := scoreboard(in.Board, in.BoardErr, in.Since, now)
 	r.Status = status
 	head := []string{fmt.Sprintf("# Goal report · %s · status %s", now.Format("2006-01-02 15:04"), status)}
 	for _, why := range reasons {
@@ -218,7 +227,7 @@ func Build(db *sql.DB, in Input, now time.Time) (*Report, error) {
 		if tail, err = storeSections(db, in, now, items); err != nil {
 			return nil, err
 		}
-		fixed = len(head) + len(body) + len(entries) + len(tail)
+		fixed = len(head) + len(body) + len(entries) + len(board) + len(tail)
 		need := fixed
 		if details > maxLines-fixed {
 			need++
@@ -245,7 +254,7 @@ func Build(db *sql.DB, in Input, now time.Time) (*Report, error) {
 	if cut {
 		body = append(body, fmt.Sprintf("(goal and next lines of %d leads cut for length; see their status files)", short))
 	}
-	r.Text = strings.Join(append(append(head, body...), tail...), "\n") + "\n"
+	r.Text = strings.Join(slices.Concat(head, body, board, tail), "\n") + "\n"
 	return r, nil
 }
 
