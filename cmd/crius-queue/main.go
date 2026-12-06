@@ -7,6 +7,7 @@
 //	crius-queue answer <id|number> [--by who] <text…>   number = place in the list, as /waiting shows it
 //	crius-queue cards --json                      open rows not carded yet, shaped for AskUserQuestion (Card)
 //	crius-queue carded <id>                       mark a row carded; a second time changes nothing and says so
+//	crius-queue reopen <id>                       turn a repeat (one not told, or to decide again) into an open question
 //
 // Every NEED-OWNER bus line is a row without a call; a Crius DECISION/INFO/OWNER/ANSWER line whose text opens with
 // "[queue qN]" answers row qN (the tag further on answers nothing). list also reads every lead's
@@ -53,7 +54,7 @@ type usage string
 
 func (u usage) Error() string { return string(u) }
 
-const help = "usage: crius-queue init [--since T] | list [--json] | add --title T --from F [--do D] [--why W] [--unblocks U] [--options \"A|B\"] | answer <id|number> [--by who] <text…> | cards --json | carded <id>"
+const help = "usage: crius-queue init [--since T] | list [--json] | add --title T --from F [--do D] [--why W] [--unblocks U] [--options \"A|B\"] | answer <id|number> [--by who] <text…> | cards --json | carded <id> | reopen <id>"
 
 // View is what list --json prints: the mod draws it.
 type View struct {
@@ -172,6 +173,15 @@ func run(home string, now time.Time, args []string, out io.Writer) error {
 			}
 		}
 		return json.NewEncoder(out).Encode(cards)
+	case "reopen":
+		if len(args) != 2 {
+			return usage(help)
+		}
+		if err := ownerqueue.Reopen(home, now, args[1]); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "%s is open again\n", args[1])
+		return nil
 	case "carded":
 		if len(args) != 2 {
 			return usage(help)
@@ -317,7 +327,7 @@ func printList(out io.Writer, v View) {
 		}
 	}
 	if len(v.Untold) > 0 {
-		fmt.Fprintf(out, "Asked again, but the asker could not be told your earlier answer (%d):\n", len(v.Untold))
+		fmt.Fprintf(out, "Asked again, but the asker could not be told your earlier answer (%d; crius-queue reopen <id> asks you again):\n", len(v.Untold))
 		for _, u := range v.Untold {
 			fmt.Fprintln(out, "  ! "+u)
 		}
@@ -400,7 +410,7 @@ func untold(q *ownerqueue.Queue) []string {
 	var out []string
 	for _, r := range q.Rows {
 		if r.State == ownerqueue.Repeat && (strings.HasPrefix(r.Told, "not told") || strings.HasPrefix(r.Told, "telling")) {
-			out = append(out, r.ID+" (repeat of "+r.RepeatOf+", "+r.From+"): "+r.Told)
+			out = append(out, r.ID+" "+r.Title+" (repeat of "+r.RepeatOf+", "+r.From+"): "+r.Told)
 		}
 	}
 	return out

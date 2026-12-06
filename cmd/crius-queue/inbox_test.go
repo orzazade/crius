@@ -106,3 +106,34 @@ func TestAnAskAnsweredOverADayAgoOpensWithTheEarlierAnswerOnItsCard(t *testing.T
 		t.Fatalf("want the renewed ask as a card with the earlier answer, got %+v", cards)
 	}
 }
+
+// Review 3 of B6, P3: an untold repeat names its question in list, and reopen turns it into an open question.
+func TestAnUntoldRepeatNamesItsQuestionAndReopenOpensIt(t *testing.T) {
+	h := setup(t, "2026-10-30T09:00 NEED-OWNER cortex:lead -> crius — May I restart the demo worker?\n"+
+		"2026-10-30T09:20 ANSWER crius:lead -> cortex:lead — [queue q1] owner: yes\n")
+	cli(t, h, "list")
+	for _, l := range []string{"cortex.log.remote", "crius.log.remote"} { // no log takes the answer back
+		if err := os.WriteFile(filepath.Join(h, "bus", l), []byte("post with the box wrapper\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := os.OpenFile(filepath.Join(h, "bus", "cortex.log"), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("2026-10-30T09:40 NEED-OWNER cortex:lead -> crius — May I restart the demo worker?\n")
+	f.Close()
+	if out := cli(t, h, "list"); !strings.Contains(out, "  ! q2 May I restart the demo worker? (repeat of q1, cortex): not told: ") {
+		t.Fatalf("want the untold line to name the question, got:\n%s", out)
+	}
+	if got := cli(t, h, "reopen", "q2"); got != "q2 is open again\n" {
+		t.Fatalf("got %q", got)
+	}
+	var v View
+	if err := json.Unmarshal([]byte(cli(t, h, "list", "--json")), &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Open) != 1 || v.Open[0].ID != "q2" || len(v.Untold) != 0 || v.Repeats != 0 {
+		t.Fatalf("want q2 open, nothing untold, no repeats, got %+v", v)
+	}
+}

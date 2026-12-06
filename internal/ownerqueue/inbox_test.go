@@ -2,6 +2,7 @@ package ownerqueue
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,7 +47,7 @@ func TestARepeatOfAnAnsweredQuestionIsRefusedAndAnsweredBack(t *testing.T) {
 	if _, err := List(h, now); err != nil {
 		t.Fatal(err)
 	}
-	appendTo(t, h, "importer.log", "2026-10-30T11:00 NEED-OWNER importer:m2 -> crius — pick a or C,  for the csv mapping (2026-10-31)? options: A | C\n")
+	appendTo(t, h, "importer.log", "2026-10-30T11:00 NEED-OWNER importer:m2 -> crius — pick a or C,  for the csv mapping (2026-10-30)? options: A | C\n")
 	appendTo(t, h, "billing.log", "2026-10-30T11:05 NEED-OWNER billing:lead -> crius — Pick A or C for the CSV mapping\n")
 	q, err := List(h, now)
 	if err != nil {
@@ -267,20 +268,88 @@ func TestAFailedSaveAfterThePostNeverPostsAgain(t *testing.T) {
 
 // Review 2 of B6, P3: only the whole clearing phrase, then the end, ":" or " - ", clears a row.
 func TestOnlyAWholeClearingPhraseClearsARow(t *testing.T) {
-	h := home(t, map[string]string{"quotes.log": "2026-10-30T09:00 NEED-OWNER quotes:m1 -> crius — Renew the session\n" +
-		"2026-10-30T09:01 NEED-OWNER quotes:m1 -> crius — Approve the plan\n" +
-		"2026-10-30T09:02 NEED-OWNER quotes:m1 -> crius — Pick the bank\n"})
+	var asks, tags []string
+	texts := []string{
+		"resolved",                       // q1: the end: clears
+		"unblocked partly, still need X", // q2: open
+		"unblocked - still need X",       // q3: " - " and more (review 3 of B6): open
+		"no longer holds: the PR landed", // q4: ":": clears
+		"resolved. Landed in develop",    // q5: ".": clears
+		"unblocked,",                     // q6: "," at the end: clears
+	}
+	for i, text := range texts {
+		asks = append(asks, fmt.Sprintf("2026-10-30T09:0%d NEED-OWNER quotes:m1 -> crius — Ask number %d\n", i, i+1))
+		tags = append(tags, fmt.Sprintf("2026-10-30T10:0%d INFO quotes:m1 -> crius — [queue q%d] %s\n", i, i+1, text))
+	}
+	h := home(t, map[string]string{"quotes.log": strings.Join(asks, "")})
 	if err := Init(h, "2026-10-30T00:00"); err != nil {
 		t.Fatal(err)
 	}
-	appendTo(t, h, "quotes.log", "2026-10-30T10:00 INFO quotes:m1 -> crius — [queue q1] resolved\n"+
-		"2026-10-30T10:01 INFO quotes:m1 -> crius — [queue q2] unblocked partly, still need X\n"+
-		"2026-10-30T10:02 DONE quotes:m1 -> crius — [queue q3] no longer needed - the bank is fixed\n")
+	appendTo(t, h, "quotes.log", strings.Join(tags, ""))
 	q, err := List(h, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := q.Rows[0].State + " " + q.Rows[1].State + " " + q.Rows[2].State; got != "withdrawn open withdrawn" {
-		t.Fatalf("want q1 and q3 cleared, q2 open (\"unblocked partly\"), got %s", got)
+	var got []string
+	for _, r := range q.Rows {
+		got = append(got, r.State)
+	}
+	if want := "withdrawn open open withdrawn withdrawn withdrawn"; strings.Join(got, " ") != want {
+		t.Fatalf("want %s, got %s", want, strings.Join(got, " "))
+	}
+}
+
+// Review 3 of B6, P2: dates and times stay in the question a repeat matches on: "down since 08:10" answered, then
+// "down since 01:05" 17 h later is a new event and opens (the earlier answer kept as context).
+func TestARepeatKeepsDatesAndTimes(t *testing.T) {
+	h := home(t, map[string]string{
+		"env.log":   "2026-10-29T08:20 NEED-OWNER env:lead -> crius — env004 down since 08:10, switch on?\n",
+		"crius.log": "2026-10-29T08:30 ANSWER crius:lead -> env:lead — [queue q1] owner: done\n",
+	})
+	if err := Init(h, "2026-10-29T00:00"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := List(h, now); err != nil {
+		t.Fatal(err)
+	}
+	appendTo(t, h, "env.log", "2026-10-30T01:30 NEED-OWNER env:lead -> crius — env004 down since 01:05, switch on?\n")
+	q, err := List(h, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := open(t, q)
+	if q.Repeats() != 0 || len(rows) != 1 || rows[0].Earlier != "you answered on 2026-10-29T08:30: owner: done" {
+		t.Fatalf("want the 01:05 ask open with the earlier answer as context, got %d repeats, %+v", q.Repeats(), q.Rows)
+	}
+}
+
+// Review 3 of B6, P3: Reopen turns a repeat (stuck, or wrong) into a normal open question; another row is refused.
+func TestReopenTurnsARepeatIntoAnOpenQuestion(t *testing.T) {
+	defer func(f func(string, string, string) error) { appendLine = f }(appendLine)
+	appendLine = func(string, string, string) error { return errors.New("disk full") }
+	h := home(t, map[string]string{
+		"a-first.log": "2026-10-30T09:00 NEED-OWNER importer:lead -> crius — Pick A or C\n",
+		"crius.log":   "2026-10-30T09:30 ANSWER crius:lead -> importer:lead — [queue q1] owner: A\n",
+	})
+	if err := Init(h, "2026-10-30T00:00"); err != nil {
+		t.Fatal(err)
+	}
+	appendTo(t, h, "importer.log", "2026-10-30T11:00 NEED-OWNER importer:lead -> crius — Pick A or C\n")
+	if _, err := List(h, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reopen(h, now, "q2"); err != nil {
+		t.Fatal(err)
+	}
+	q, err := List(h, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := q.Rows[1]
+	if r.State != Open || r.Answer != "" || r.Told != "" || r.RepeatOf != "" || r.Earlier != "you answered on 2026-10-30T09:30: owner: A" || q.Repeats() != 0 {
+		t.Fatalf("want q2 open with the earlier answer as context, got %+v", r)
+	}
+	if err := Reopen(h, now, "q1"); err == nil || !strings.Contains(err.Error(), "q1 is answered, not a repeat") {
+		t.Fatalf("want q1 refused, got %v", err)
 	}
 }

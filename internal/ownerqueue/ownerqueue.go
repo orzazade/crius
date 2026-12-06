@@ -731,39 +731,46 @@ func syncLocked(home string, now time.Time) (*Queue, error) {
 	return q, tell(home, now, q)
 }
 
-// markRepeat makes r a Repeat of the newest row of its asker with the same question (norm) that the owner answered
-// (byOwner: a row Crius closed itself, such as "settled: duplicate", decided nothing) at or before r opened, when that
-// answer is less than repeatWindow old. An older answer only goes on r as Earlier, and r opens. False when r is no
-// repeat.
+// markRepeat makes r a Repeat of the newest row of its asker with the same question (norm: dates and times kept) that
+// the owner answered (byOwner: a row Crius closed itself, such as "settled: duplicate", decided nothing) at or before r
+// opened, less than repeatWindow before. Else the newest such answer to the question with its dates and times left out
+// (loose: "down since 08:10" and "down since 01:05") only goes on r as Earlier, and r opens. False when r is no repeat.
 func markRepeat(q *Queue, r *Row) bool {
-	k := norm(question(*r))
-	if k == "" || r.Opened == "" {
+	exact, like := norm(question(*r)), loose(question(*r))
+	if like == "" || r.Opened == "" {
 		return false
 	}
-	var o *Row
+	var same, near *Row
 	for i := range q.Rows {
 		c := &q.Rows[i]
 		if c.ID == r.ID || c.State != Answered || !byOwner(*c) || c.From != r.From || c.AnsweredAt == "" || c.AnsweredAt > r.Opened ||
-			norm(question(*c)) != k {
+			loose(question(*c)) != like {
 			continue
 		}
-		if o == nil || c.AnsweredAt >= o.AnsweredAt {
-			o = c
+		if near == nil || c.AnsweredAt >= near.AnsweredAt {
+			near = c
+		}
+		if norm(question(*c)) == exact && (same == nil || c.AnsweredAt >= same.AnsweredAt) {
+			same = c
 		}
 	}
-	if o == nil {
-		return false
+	if same != nil {
+		at, err1 := time.ParseInLocation(stamp, same.AnsweredAt, time.Local)
+		asked, err2 := time.ParseInLocation(stamp, r.Opened, time.Local)
+		if err1 == nil && err2 == nil && asked.Sub(at) < repeatWindow {
+			r.State, r.RepeatOf, r.Answer, r.AnsweredAt, r.AnsweredBy = Repeat, same.ID, same.Answer, same.AnsweredAt, same.AnsweredBy
+			return true
+		}
 	}
-	at, err1 := time.ParseInLocation(stamp, o.AnsweredAt, time.Local)
-	asked, err2 := time.ParseInLocation(stamp, r.Opened, time.Local)
-	if err1 != nil || err2 != nil || asked.Sub(at) >= repeatWindow {
-		// the same words a day later may be a new event ("env004 down since 12-12"): the owner sees it again
-		r.Earlier = "you answered on " + o.AnsweredAt + ": " + o.Answer
-		return false
+	if near != nil {
+		// a day later, or other dates or times, may be a new event ("env004 down since 12-12"): the owner sees it again
+		r.Earlier = earlier(*near)
 	}
-	r.State, r.RepeatOf, r.Answer, r.AnsweredAt, r.AnsweredBy = Repeat, o.ID, o.Answer, o.AnsweredAt, o.AnsweredBy
-	return true
+	return false
 }
+
+// earlier is the note an open row carries of the owner's answer to the same question before.
+func earlier(o Row) string { return "you answered on " + o.AnsweredAt + ": " + o.Answer }
 
 // repeatWindow is how long an owner's answer refuses the same question again (lead decision, review 2 of B6).
 const repeatWindow = 24 * time.Hour
@@ -778,17 +785,24 @@ func question(r Row) string {
 
 var (
 	normDateRe = regexp.MustCompile(`\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d)?Z?)?|\b\d\d-\d\d\b|\b\d{1,2}:\d\d\b`)
-	// clearRe is the text of an asker's tagged line that clears its row: a whole clearing phrase, then the end, ":" or
-	// " - " (the asker's own words on the live bus: "[queue q156] no longer holds: …"). "unblocked partly, still need
-	// X" clears nothing.
-	clearRe = regexp.MustCompile(`(?i)^(?:no longer (?:holds|needed|blocks|blocked|asks?)|not needed|unblocked|resolved|withdrawn|withdraws|withdraw|cancelled|cancels|cancel)(?:\s*$|\s*:|\s+[-—]\s)`)
+	// clearRe is the text of an asker's tagged line that clears its row: a whole clearing phrase, then the end, ":",
+	// "." or a "," that ends the line (the asker's own words on the live bus: "[queue q156] no longer holds: …").
+	// "unblocked partly, still need X" and "unblocked - still need X" clear nothing.
+	clearRe = regexp.MustCompile(`(?i)^(?:no longer (?:holds|needed|blocks|blocked|asks?)|not needed|unblocked|resolved|withdrawn|withdraws|withdraw|cancelled|cancels|cancel)(?:\s*$|\s*:|\s*\.|\s*,\s*$)`)
 )
 
-// norm is a question as two asks are compared: lower case, dates, times and a "[queue qN]" tag out, punctuation as
-// space, spaces collapsed. Commit shas, ticket and PR numbers and labels such as "Q1" stay: they name what is asked (an
-// approval of one sha is no approval of another). Two asks are the same only when this text is equal.
-func norm(s string) string {
-	s = normDateRe.ReplaceAllString(tagRe.ReplaceAllString(strings.ToLower(s), " "), " ")
+// norm is a question as two asks are compared for a repeat: lower case, a "[queue qN]" tag out, punctuation as space,
+// spaces collapsed. Dates, times, commit shas, ticket and PR numbers and labels such as "Q1" stay: they name what is
+// asked ("down since 08:10" is not "down since 01:05"; an approval of one sha is no approval of another).
+func norm(s string) string { return words(tagRe.ReplaceAllString(strings.ToLower(s), " ")) }
+
+// loose is norm with dates and times out too: it finds an earlier answer to show as context, never a repeat.
+func loose(s string) string {
+	return words(normDateRe.ReplaceAllString(tagRe.ReplaceAllString(strings.ToLower(s), " "), " "))
+}
+
+// words is s with every rune but letters and digits as a space, spaces collapsed.
+func words(s string) string {
 	return strings.Join(strings.Fields(strings.Map(func(r rune) rune {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			return r
@@ -1110,3 +1124,25 @@ func localStamp(t time.Time) string { return t.In(time.Local).Format(stamp) }
 
 // appendLine posts a line on a bus log; a test swaps it to make the write fail.
 var appendLine = store.AppendLine
+
+// Reopen turns repeat row id into a normal open question, for a repeat the asker could not be told ("not told",
+// "telling") or one the owner wants to decide again: the earlier answer stays as Earlier. Any other row is refused.
+func Reopen(home string, now time.Time, id string) error {
+	return locked(home, func() error {
+		q, err := syncLocked(home, now)
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(q.Rows, func(r Row) bool { return r.ID == id })
+		if i < 0 {
+			return fmt.Errorf("no row %s", id)
+		}
+		r := &q.Rows[i]
+		if r.State != Repeat {
+			return fmt.Errorf("%s is %s, not a repeat", id, r.State)
+		}
+		r.Earlier = earlier(*r)
+		r.State, r.RepeatOf, r.Answer, r.AnsweredAt, r.AnsweredBy, r.Told = Open, "", "", "", "", ""
+		return save(home, q)
+	})
+}
