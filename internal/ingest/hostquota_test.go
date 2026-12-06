@@ -119,3 +119,29 @@ func TestReportFromStoreMatchesTheSweepAcrossHosts(t *testing.T) {
 		t.Fatalf("Mac-wide figures are the Mac's: 7d %v last %v", rep.SevenPct, rep.LastSample)
 	}
 }
+
+// A tail that slid is read on from the last line read, wherever it now sits: the lines before it are not read again
+// (the Legion's copy is up to 20000 lines, read every run), and a bad line among them is warned about once.
+func TestASlidHostCopyIsReadOnFromItsLastLine(t *testing.T) {
+	x := quotaCase(t)
+	reset := qNow.Add(48 * time.Hour)
+	l1 := loginAt("aaaa1111bbbb", qNow.Add(-40*time.Minute), 55, reset)
+	l2 := loginAt("aaaa1111bbbb", qNow.Add(-30*time.Minute), 56, reset)
+	l3 := loginAt("aaaa1111bbbb", qNow.Add(-20*time.Minute), 57, reset)
+	bad := quota.Line{TS: iso(qNow.Add(-35 * time.Minute)), Kind: "change", RL: true} // no session: ingest refuses it
+	x.hostCopy("legion", l1, bad, l2)
+	if st := x.run(); len(grepAlerts(st.Warnings, "bad quota line")) != 1 {
+		t.Fatalf("the bad line is warned about on its first read: %q", st.Warnings)
+	}
+	x.hostCopy("legion", bad, l2, l3) // the tail slid past l1
+	st := x.run()
+	if w := grepAlerts(st.Warnings, "bad quota line"); len(w) != 0 {
+		t.Fatalf("a bad line already read is warned about again: %q", w)
+	}
+	if got := x.q("select rows from coverage where source = 'quota-host'")[0][0]; got != "4" {
+		t.Fatalf("lines read in all: want 3 then 1 (only l3), got %s", got)
+	}
+	if got := x.quotaByHost(); got != "legion=3" {
+		t.Fatalf("rows: %s", got)
+	}
+}

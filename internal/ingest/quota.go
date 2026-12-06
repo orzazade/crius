@@ -194,9 +194,9 @@ func (r *runner) ingestHostQuota() {
 
 // hostQuotaFile reads one host copy from where the last read ended. The sweep rewrites the copy whole each run (a new
 // file; a tail that slides once the remote spool passes its line limit), so a byte offset alone says nothing: the
-// cursor keeps the last line read (its start in state, its hash in sha) and the read goes on after it only when that
-// line still sits there; else the copy is read from its start. A row's key is its host and content, never its place,
-// so a re-read adds nothing.
+// cursor keeps the hash of the last line read (sha), and the read goes on after that line wherever it now sits (the
+// newest such line). Only a copy without it (the remote spool replaced or cut past it) is read from its start, its
+// bad lines warned about again. A row's key is its host and content, never its place, so a re-read adds nothing.
 func (r *runner) hostQuotaFile(tx *sql.Tx, host, path string) error {
 	c, err := getCursor(tx, "quota-host", path)
 	if err != nil {
@@ -207,9 +207,8 @@ func (r *runner) hostQuotaFile(tx *sql.Tx, host, path string) error {
 		return err
 	}
 	start := int64(0)
-	if last, err := strconv.ParseInt(c.state, 10, 64); err == nil && c.sha != "" && last >= 0 && last < c.offset &&
-		c.offset <= int64(len(b)) && sha1Hex(b[last:c.offset]) == c.sha {
-		start = c.offset
+	if c.sha != "" {
+		start = afterLine(b, c.sha)
 	}
 	next, n := c, 0
 	for pos := start; pos < int64(len(b)); {
@@ -223,13 +222,26 @@ func (r *runner) hostQuotaFile(tx *sql.Tx, host, path string) error {
 				return err
 			}
 		}
-		next = cursor{offset: pos + int64(len(raw)), state: strconv.FormatInt(pos, 10), sha: sha1Hex(raw)}
+		next = cursor{offset: pos + int64(len(raw)), sha: sha1Hex(raw)}
 		pos, n = next.offset, n+1
 	}
 	if next == c {
 		return nil
 	}
 	return saveCursor(tx, "quota-host", path, next, n)
+}
+
+// afterLine is where the newest complete line of b whose sha1 is sha ends; 0 when b holds no such line.
+func afterLine(b []byte, sha string) int64 {
+	end := bytes.LastIndexByte(b, '\n') + 1 // a last line without its newline is not read yet
+	for end > 0 {
+		start := bytes.LastIndexByte(b[:end-1], '\n') + 1
+		if sha1Hex(b[start:end]) == sha {
+			return int64(end)
+		}
+		end = start
+	}
+	return 0
 }
 
 // quotaChecks queues the alerts of design §5 and §8: the account guard (S1), a stale sampler, and the pace and
