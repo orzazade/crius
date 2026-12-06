@@ -200,7 +200,8 @@ var beforeRead = func(path string) {}
 //     named) and ticket-check*.txt files under state/tickets: the file's modified day (the run's time), or a date on
 //     the summary line itself; a date on another line is evidence (a deploy time), not the run;
 //   - in the session transcripts the playbook keeps under state/playbook/run, the result of a Bash tool call whose
-//     command runs ticket-check (the result's "timestamp" day); a tail of a bus log or a subagent's report is no run.
+//     command runs ticket-check or ticket-report (which runs ticket-check itself), on the result's "timestamp" day;
+//     a tail of a bus log or a subagent's report is no run.
 //
 // bus/notes (a long DONE's whole text) and other state/tickets files (handovers, ready-for-qa notes) are a builder's
 // own words and never count. A file gone between listing and reading is skipped and counted in vanished; a folder that
@@ -343,7 +344,8 @@ type block struct {
 	Content   json.RawMessage          `json:"content"`
 }
 
-// scanTranscript scans the result of each Bash tool call whose command runs ticket-check, on the result's local day.
+// scanTranscript scans the result of each Bash tool call whose command runs ticket-check or ticket-report, on the
+// result's local day.
 // Lines that are not JSON or not this shape are skipped: a transcript holds many kinds of line.
 func scanTranscript(f io.Reader, scan func(s, day string)) error {
 	runs := map[string]bool{} // tool_use ids of Bash calls running ticket-check
@@ -356,7 +358,7 @@ func scanTranscript(f io.Reader, scan func(s, day string)) error {
 			if json.Unmarshal(b, &l) == nil && json.Unmarshal(l.Message.Content, &blocks) == nil {
 				for _, c := range blocks {
 					switch {
-					case c.Type == "tool_use" && c.Name == "Bash" && strings.Contains(c.Input.Command, "ticket-check"):
+					case c.Type == "tool_use" && c.Name == "Bash" && runsTicketCheck(c.Input.Command):
 						runs[c.ID] = true
 					case c.Type == "tool_result" && runs[c.ToolUseID]:
 						// the transcript's time is UTC; the day is the local one, as every other day here
@@ -672,4 +674,10 @@ func sorted(m map[string]*Row) []Row {
 		return out[i].Project < out[j].Project
 	})
 	return out
+}
+
+// runsTicketCheck says whether a Bash command runs ticket-check: directly, or through ticket-report, which runs every
+// check itself, prints the same summary line and refuses unless all pass.
+func runsTicketCheck(command string) bool {
+	return strings.Contains(command, "ticket-check") || strings.Contains(command, "ticket-report")
 }

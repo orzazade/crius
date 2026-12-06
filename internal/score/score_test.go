@@ -549,3 +549,18 @@ func TestEscapeRowsAreTrimmedAndBadDatesNoted(t *testing.T) {
 		t.Fatalf("missing bad-row note:\n%s", out)
 	}
 }
+
+// ticket-report runs ticket-check itself and refuses unless every check passes, so its output is a run too.
+func TestATicketReportCommandsPassCounts(t *testing.T) {
+	_, home := testutil.Temp(t)
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	testutil.Write(t, filepath.Join(home, "state", "playbook", "run", "s1.jsonl"),
+		transcript(at, "t1", "Bash", "bun ~/skills/ticket-path/bin/ticket-report.ts --ticket 93401", "ticket-check 93401: 9 of 9 checks passed"))
+	r, err := Count(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, has := r.Passes["93401"]; !has {
+		t.Fatalf("a ticket-report command's pass must count: %v", r.Passes)
+	}
+}
