@@ -14,7 +14,18 @@ A piece of work is done only when all of these hold:
    into an integration branch after their own tests and a quick QA check, and one batch gate (full suites, demo sweep, one
    deep review of the batch diff) runs every 6-8 items or 3 hours; main moves to the gated sha (owner, 2026-10-25).
 3. **Proof in the DONE line.** The bus line names the item, the commit sha, the test command and its counts.
-   A DONE without that is a claim, not done.
+   A DONE without that is a claim, not done. For a project listed in `~/.crius/state/done-gate.projects` (one name
+   per line, `#` comments; no file means no project), bus-post refuses a DONE whose text has no `evidence: <path>`
+   (absolute or `~/…`) naming a file with a non-empty line for each key, `exit: 0` and a 7-40 hex sha:
+   ```
+   item: M3 export button
+   sha: 71c4164
+   test: go test ./...
+   counts: 41 passed, 0 failed
+   exit: 0
+   where: branch demo/m3 (the URL, branch or path where the result lives)
+   readback: git log -1 demo/m3 (what a checker reads there)
+   ```
 4. **Checked by someone else.** QA, or Crius, re-runs the check on a clean checkout of that sha with real-shaped
    data before it is reported to the owner. A builder's own word never closes an item. With batch gates, the team's QA
    batch gate is that check and the lead merges on it; Crius does not re-run it (owner, 2026-10-25).

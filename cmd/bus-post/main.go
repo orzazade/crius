@@ -20,6 +20,9 @@
 // A DONE from a lead listed in projects.toml leads whose GOAL block the goal report cannot read is posted, and one ALERT
 // to the lead follows it with the parser's line, why and fix (goalcheck.go).
 //
+// A DONE from a project listed in ~/.crius/state/done-gate.projects is refused unless its text names an evidence file
+// (`evidence: <path>`) with item, sha, test, counts, exit 0, where and readback (donegate.go, docs/RULES.md §1).
+//
 // A recipient name with a project part is lower case: a line to quotes:P5 went unread for 2 h (quotes:lead 04:58).
 //
 // A project's table in ~/.crius/bus.toml adds the guards in guards.go: hex words must be commits, and one live run at a
@@ -206,6 +209,11 @@ func postLine(args []string, now time.Time, stderr io.Writer) int {
 	}
 	if typ == "VERIFIED" {
 		if err := checkRunLog(text); err != nil {
+			return refuse(stderr, "%v", err)
+		}
+	}
+	if typ == "DONE" {
+		if err := checkDoneEvidence(store.Home(), project, text); err != nil {
 			return refuse(stderr, "%v", err)
 		}
 	}
