@@ -85,7 +85,7 @@ func Report(home string, o Options, w io.Writer) error {
 			out.LongCtxNote = out.TokensNote
 		} else {
 			out.LongCtxNote = fmt.Sprintf("%% of each row's list-price $ in requests whose context (input + cache read + cache write)"+
-				" is above %dK; n/a when the row has no priced request", CtxAbove/1000) + note
+				" is above %dK; n/a when the row has no priced request; * some requests had no list price and are left out", CtxAbove/1000) + note
 			n := 0
 			for _, w := range rows {
 				if w.Tokens == nil && (w.Dones > 0 || w.Checks() > 0) {
@@ -242,6 +242,7 @@ func addTokens(home string, db *sql.DB, rows []Row) ([]Row, int64, error) {
 		if v, ok := s.Share(); ok {
 			m[k].LongCtx = &v
 		}
+		m[k].Unpriced = s.Unpriced
 	}
 	return sorted(m), none, nil
 }
@@ -403,6 +404,9 @@ func text(w io.Writer, o output, haveDB bool) error {
 			tk, per = toks(*r.Tokens), "-"
 			if r.LongCtx != nil {
 				long = fmt.Sprintf("%.1f%%", *r.LongCtx)
+				if r.Unpriced > 0 {
+					long += "*"
+				}
 			}
 			if c := r.Checks(); c > 0 {
 				per = toks(*r.Tokens / int64(c))

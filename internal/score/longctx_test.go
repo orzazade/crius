@@ -50,7 +50,8 @@ artifact_dirs = []
 		"insert into request (request_id, session, ts_first, query_source, tok_in, tok_cache_read, tok_cache_write, cost_list_usd) values" +
 			" ('a1', 's-acme', '2026-12-02T12:00:00Z', 'main', 1000, 148000, 1000, 3.0)," +
 			" ('a2', 's-acme', '2026-12-02T12:01:00Z', 'main', 1000, 98000, 1000, 1.0)," +
-			" ('a3', 's-acme', '2026-12-02T12:02:00Z', 'subagent:Explore', 1000, 49000, 0, 1.0)",
+			" ('a3', 's-acme', '2026-12-02T12:02:00Z', 'subagent:Explore', 1000, 49000, 0, 1.0)," +
+			" ('a4', 's-acme', '2026-12-02T12:03:00Z', 'main', 1000, 49000, 0, null)",
 		// zeta: tokens but no list price: its share is n/a, never 0
 		"insert into request (request_id, session, ts_first, query_source, tok_in, tok_cache_read, cost_list_usd) values" +
 			" ('z1', 's-zeta', '2026-12-02T12:00:00Z', 'main', 1000, 200000, null)",
@@ -88,8 +89,8 @@ func TestLongContextSpendShareMath(t *testing.T) {
 		t.Fatalf("zeta has no priced spend: want no share (n/a), got one")
 	}
 	out := report(t, home)
-	if !regexp.MustCompile(`(?m)^\s*acme .* 60\.0%\s*$`).MatchString(out) {
-		t.Errorf("acme row lacks its 60.0%% long-context share:\n%s", out)
+	if !regexp.MustCompile(`(?m)^\s*acme .* 60\.0%\*\s*$`).MatchString(out) {
+		t.Errorf("acme row lacks its 60.0%%* long-context share (one request unpriced):\n%s", out)
 	}
 	if !regexp.MustCompile(`(?m)^\s*zeta .* n/a\s*$`).MatchString(out) {
 		t.Errorf("zeta row must end in n/a for its long-context share:\n%s", out)

@@ -13,7 +13,8 @@ func TestHandoffFindsTheSectionAndCountsItsLines(t *testing.T) {
 	}{
 		{"none", block + "\n## Notes\nsome notes\n", "no ## Handoff section"},
 		{"ok", block + "\n## Handoff\nwhere things are\n\nopen items\n\n## Notes\nlater\n", "handoff ok (3 lines)"},
-		{"to the end", block + "## handoff (12-07)\nline\n\n\n", "handoff ok (1 lines)"},
+		{"to the end", block + "## handoff (12-07)\nline\n\n\n", "handoff ok (1 line)"},
+		{"fence inside", block + "## Handoff\nrun:\n```\n# a shell comment\n```\ndone\n## Notes\n", "handoff ok (5 lines)"},
 		{"in a fence", block + "```\n## Handoff\nx\n```\n", "no ## Handoff section"},
 		{"empty", block + "## Handoff\n\n## Notes\n", "handoff empty"},
 		{"too long", block + "## Handoff\n" + strings.Repeat("line\n", 61), "handoff too long (61 lines, at most 60)"},

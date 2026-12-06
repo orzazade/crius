@@ -77,8 +77,9 @@ func TestContextAlertOnceAtTheCrossing(t *testing.T) {
 	if len(a) != 1 {
 		t.Fatalf("context 131K: want one ALERT, got %q", a)
 	}
-	for _, w := range []string{"-> shop:lead — ", "context 131K: write your 1-page handoff (" + status,
-		"no ## Handoff section", "and ask Crius to restart you", "aaaaaaaa"} {
+	// the instruction comes first: fit cuts a long line at its end, so a long status note must not cut it off
+	for _, w := range []string{"-> shop:lead — context 131K: write your 1-page handoff (" + status +
+		") and ask Crius to restart you (session aaaaaaaa; no ## Handoff section)"} {
 		if !strings.Contains(a[0], w) {
 			t.Errorf("ALERT %q lacks %q", a[0], w)
 		}
@@ -101,7 +102,7 @@ func TestContextAlertOnceAtTheCrossing(t *testing.T) {
 	x.run()
 	x.run()
 	a = x.shopBus()
-	if len(a) != 2 || !strings.Contains(a[1], "context 125K") || !strings.Contains(a[1], "handoff ok (2 lines)") {
+	if len(a) != 2 || !strings.Contains(a[1], "context 125K") || !strings.Contains(a[1], "handoff ok (2 lines))") {
 		t.Fatalf("second crossing: want one more ALERT naming 125K and the handoff, got %q", a)
 	}
 }
@@ -128,5 +129,35 @@ func TestContextAlertForABuilderAndNotForOldOrUnfiledSessions(t *testing.T) {
 		if !strings.Contains(a[0], w) {
 			t.Errorf("ALERT %q lacks %q", a[0], w)
 		}
+	}
+}
+
+// Review P2: the line goes to the role, so a lead restarted before the next ingest run must not get its old session's
+// "restart you".
+func TestContextAlertSkipsASessionItsRoleHasMovedOnFrom(t *testing.T) {
+	x, _ := ctxCase(t)
+	old, fresh := "eeeeeeee-0000-0000-0000-00000000000e", "ffffffff-0000-0000-0000-00000000000f"
+	x.ctxStart(old, "lead", ctxNow.Add(-20*time.Minute))
+	x.ctxTurn(old, "e1", ctxNow.Add(-6*time.Minute), 150000)
+	x.ctxStart(fresh, "lead", ctxNow.Add(-4*time.Minute))
+	x.ctxTurn(fresh, "f1", ctxNow.Add(-3*time.Minute), 20000)
+	x.run()
+	if a := x.shopBus(); len(a) != 0 {
+		t.Fatalf("shop:lead runs in a fresh session at 20K: want no ALERT, got %q", a)
+	}
+}
+
+// Review P3: a status file that cannot be read is named as such.
+func TestContextAlertNamesAnUnreadableStatusFile(t *testing.T) {
+	x, status := ctxCase(t)
+	if err := os.Remove(status); err != nil {
+		t.Fatal(err)
+	}
+	s := "abababab-0000-0000-0000-0000000000ab"
+	x.ctxStart(s, "lead", ctxNow.Add(-20*time.Minute))
+	x.ctxTurn(s, "s1", ctxNow.Add(-time.Minute), 200000)
+	x.run()
+	if a := x.shopBus(); len(a) != 1 || !strings.Contains(a[0], "and ask Crius to restart you (session abababab; status file unreadable: ") {
+		t.Fatalf("want one ALERT naming the unreadable status file, got %q", a)
 	}
 }

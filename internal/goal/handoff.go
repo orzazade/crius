@@ -20,7 +20,8 @@ var (
 func Handoff(text string) string {
 	lines := strings.Split(strings.ReplaceAll(strings.TrimPrefix(text, "\ufeff"), "\r\n", "\n"), "\n")
 	fence := ""
-	for i, l := range lines {
+	// inFence moves the fence state over line l and says whether l is a fence line or inside a fence.
+	inFence := func(l string) bool {
 		t := strings.TrimSpace(l)
 		if f := fenceRe.FindString(t); f != "" {
 			if fence == "" {
@@ -28,14 +29,17 @@ func Handoff(text string) string {
 			} else if f[0] == fence[0] && len(f) >= len(fence) && strings.Trim(t, f[:1]) == "" {
 				fence = ""
 			}
-			continue
+			return true
 		}
-		if fence != "" || !handoffRe.MatchString(l) {
+		return fence != ""
+	}
+	for i, l := range lines {
+		if inFence(l) || !handoffRe.MatchString(l) {
 			continue
 		}
 		n, last := 0, 0
 		for _, s := range lines[i+1:] {
-			if sectionRe.MatchString(s) {
+			if !inFence(s) && sectionRe.MatchString(s) {
 				break
 			}
 			n++
@@ -48,6 +52,9 @@ func Handoff(text string) string {
 			return "handoff empty"
 		case last > HandoffMax:
 			return fmt.Sprintf("handoff too long (%d lines, at most %d)", last, HandoffMax)
+		}
+		if last == 1 {
+			return "handoff ok (1 line)"
 		}
 		return fmt.Sprintf("handoff ok (%d lines)", last)
 	}
