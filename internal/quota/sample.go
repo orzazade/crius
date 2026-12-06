@@ -55,6 +55,14 @@ type Line struct {
 	Responded *bool `json:"responded,omitempty"`
 }
 
+// Valid is the one rule crius-ingest files a statusline spool line by and WithHosts merges a copy's line by: a time,
+// session and kind, and with rate_limits a seven-day share and reset (a line without them measured nothing; the sampler
+// refuses them). Both also need its time to parse as RFC 3339. Lines made from store rows (T3Lines) name no session
+// and are not judged by it.
+func (l Line) Valid() bool {
+	return l.TS != "" && l.Session != "" && l.Kind != "" && !(l.RL && (l.SevenPct == nil || l.SevenReset == nil))
+}
+
 type seen struct {
 	TS    string  `json:"ts"`
 	Lined bool    `json:"lined"` // a line was written for the session; RL and Vals are what it said

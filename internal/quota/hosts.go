@@ -166,6 +166,9 @@ func (r *Report) WithHosts(home string, as *Accounts) (rep *Report, notes, blind
 		ls, n, b := HostLines(home, []string{h}, r.Now)
 		notes, blind = append(notes, n...), append(blind, b...)
 		for _, l := range ls {
+			if !l.Valid() { // a line crius-ingest refuses is no sample here either
+				continue
+			}
 			if ts, err := parseTS(l.TS); err != nil || !ts.Truncate(time.Second).Before(r.filed[h]) { // stored to the second; that second may hold an unfiled line
 				lines = append(lines, l)
 			}

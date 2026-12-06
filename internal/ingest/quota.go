@@ -141,9 +141,7 @@ func (r *runner) quotaFile(tx *sql.Tx, path string) error {
 // when partial is set). Its time is stored in one form, so ordering by text is ordering by time.
 func (r *runner) quotaLine(path string, pos int64, raw []byte, partial bool) (quota.Line, bool) {
 	var l quota.Line
-	// A line with rate_limits but no seven-day share and reset measured nothing (the sampler refuses them).
-	if err := json.Unmarshal(raw, &l); err != nil || l.TS == "" || l.Session == "" || l.Kind == "" ||
-		l.RL && (l.SevenPct == nil || l.SevenReset == nil) {
+	if err := json.Unmarshal(raw, &l); err != nil || !l.Valid() {
 		r.st.BadLines++
 		r.warn(partial, "bad quota line in %s at byte %d", path, pos) // a sample that measured nothing
 		return l, false

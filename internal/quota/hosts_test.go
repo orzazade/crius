@@ -114,3 +114,23 @@ func TestWithHostsKeepsALineOfTheNewestFiledSecond(t *testing.T) {
 		t.Fatalf("the line of the newest filed second is dropped: %+v", v)
 	}
 }
+
+// WithHosts and crius-ingest judge a spool line by one rule (Line.Valid): a line ingest refuses (no session, no kind)
+// is not a sample in the merge either, so a figure does not change when the next ingest runs.
+func TestWithHostsTakesOnlyLinesIngestFiles(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 11, 21, 2, 0, 0, 0, time.UTC)
+	reset := strconv.FormatInt(now.Add(12*time.Hour).Unix(), 10)
+	ts := now.Add(-10 * time.Minute).Format(time.RFC3339)
+	b := `{"ts":"` + ts + `","kind":"change","login":"c07a2a080f26","rl":true,"seven_pct":96,"seven_reset":` + reset + "}\n" +
+		`{"ts":"` + ts + `","session":"s1","login":"aaaaaaaaaaaa","rl":true,"seven_pct":50,"seven_reset":` + reset + "}\n"
+	if err := SaveHostSpool(home, "legion", []byte(b), nil, now); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := (&Report{Now: now}).WithHosts(home, nil)
+	for _, login := range []string{"c07a2a080f26", "aaaaaaaaaaaa"} {
+		if v := got.Account(login); v != nil {
+			t.Errorf("%s: a line ingest refuses is a sample in the merge: 7d %v", login, v.SevenPct)
+		}
+	}
+}
