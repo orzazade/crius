@@ -81,6 +81,8 @@ Details: [docs/MEMORY-AND-MEASUREMENT.md](MEMORY-AND-MEASUREMENT.md) §7b, `~/.c
    A check counts only as one bus line per milestone:
    `VERIFIED crius:lead -> <project:role> — <ref> · <evidence>`, where `<ref>` is a sha, the milestone's own ref
    (e.g. F-126) or its exact text. The lead's QA may post these too. Prose like "checked PASS" does not count.
+   A check counts only when it is independent: a Crius VERIFIED, a team QA VERIFIED, a full ticket-check pass or a
+   batch gate pass with 0 failures (`crius-score` counts these). A builder's own VERIFIED of its own DONE does not.
    bus-post checks the sha the line checked against the named run log in ~/.crius/runs: the one sha the ref names, else
    the first word after it (`row F-118 · <sha> · …`); other shas and numbers after the ref (a baseline, a CI run id)
    are free of it. The run log is named by path or by its bare name. A live walk (a criterion walked on the running
