@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -87,7 +88,8 @@ func (r *runner) ingestQuota() {
 			r.warn(true, "cannot ingest %s: %v", path, err)
 		}
 	}
-	r.ingestT3Quota() // T3 threads run no statusline: their samples come from T3's own logs
+	r.ingestHostQuota() // the other machines' samples, from the sign-in sweep's copies
+	r.ingestT3Quota()   // T3 threads run no statusline: their samples come from T3's own logs
 	// Every session's account, also of sessions seen by the statusline before their transcript was read.
 	if err := r.inTx(measuredAccount); err != nil {
 		r.warn(true, "session accounts: %v", err)
@@ -103,21 +105,10 @@ func (r *runner) quotaFile(tx *sql.Tx, path string) error {
 		return err
 	}
 	next, n, err := scanLines(path, c, func(pos int64, raw []byte) error {
-		var l quota.Line
-		// A line with rate_limits but no seven-day share and reset measured nothing (the sampler refuses them).
-		if err := json.Unmarshal(raw, &l); err != nil || l.TS == "" || l.Session == "" || l.Kind == "" ||
-			l.RL && (l.SevenPct == nil || l.SevenReset == nil) {
-			r.st.BadLines++
-			r.warn(true, "bad quota line in %s at byte %d", path, pos) // a sample that measured nothing
+		l, ok := r.quotaLine(path, pos, raw, true)
+		if !ok {
 			return nil
 		}
-		t, err := time.Parse(time.RFC3339, l.TS)
-		if err != nil {
-			r.st.BadLines++
-			r.warn(false, "bad quota line in %s at byte %d", path, pos)
-			return nil
-		}
-		l.TS = t.UTC().Format(time.RFC3339) // stored in one form, so ordering by text is ordering by time
 		rl := 0
 		key := fmt.Sprintf("quota:%d:%s", pos, sha1Hex(raw)[:12])
 		var login, dir any // null when the line names none
@@ -129,20 +120,11 @@ func (r *runner) quotaFile(tx *sql.Tx, path string) error {
 		}
 		if l.RL {
 			rl = 1
-			if _, err := tx.Exec("insert or ignore into quota (source_key, ts, account, session, persona, epoch,"+
-				" five_hour_pct, five_reset, seven_day_pct, sample_kind, login) values (?,?,'max',?,?,?,?,?,?,?,?)", key,
-				l.TS, r.text(l.Session), r.text(l.Persona), l.SevenReset, l.FivePct, l.FiveReset, l.SevenPct,
-				r.text(l.Kind), login); err != nil {
+			if err := r.insertSample(tx, key, "mac", l); err != nil {
 				return err
 			}
-			if l.Responded != nil {
-				if _, err := tx.Exec("insert or ignore into quota_response (source_key, responded) values (?,?)", key,
-					*l.Responded); err != nil {
-					return err
-				}
-			}
 		}
-		_, err = tx.Exec("insert or ignore into account_seen (source_key, session, persona, ts, rl, login, config_dir)"+
+		_, err := tx.Exec("insert or ignore into account_seen (source_key, session, persona, ts, rl, login, config_dir)"+
 			" values (?,?,?,?,?,?,?)", key, r.text(l.Session), r.text(l.Persona), l.TS, rl, login, dir)
 		return err
 	})
@@ -153,6 +135,103 @@ func (r *runner) quotaFile(tx *sql.Tx, path string) error {
 		return nil
 	}
 	return saveCursor(tx, "quota", path, next, n)
+}
+
+// quotaLine parses one spool line; false for a line that measured nothing, counted and warned (making the run partial
+// when partial is set). Its time is stored in one form, so ordering by text is ordering by time.
+func (r *runner) quotaLine(path string, pos int64, raw []byte, partial bool) (quota.Line, bool) {
+	var l quota.Line
+	// A line with rate_limits but no seven-day share and reset measured nothing (the sampler refuses them).
+	if err := json.Unmarshal(raw, &l); err != nil || l.TS == "" || l.Session == "" || l.Kind == "" ||
+		l.RL && (l.SevenPct == nil || l.SevenReset == nil) {
+		r.st.BadLines++
+		r.warn(partial, "bad quota line in %s at byte %d", path, pos) // a sample that measured nothing
+		return l, false
+	}
+	t, err := time.Parse(time.RFC3339, l.TS)
+	if err != nil {
+		r.st.BadLines++
+		r.warn(false, "bad quota line in %s at byte %d", path, pos)
+		return l, false
+	}
+	l.TS = t.UTC().Format(time.RFC3339)
+	return l, true
+}
+
+// insertSample files a line with rate_limits as a `quota` row of host under key, with its response flag.
+func (r *runner) insertSample(tx *sql.Tx, key, host string, l quota.Line) error {
+	var login any // null when the line names none
+	if l.Login != "" {
+		login = r.text(l.Login)
+	}
+	if _, err := tx.Exec("insert or ignore into quota (source_key, ts, account, session, persona, epoch,"+
+		" five_hour_pct, five_reset, seven_day_pct, sample_kind, login, host) values (?,?,'max',?,?,?,?,?,?,?,?,?)", key,
+		l.TS, r.text(l.Session), r.text(l.Persona), l.SevenReset, l.FivePct, l.FiveReset, l.SevenPct,
+		r.text(l.Kind), login, host); err != nil {
+		return err
+	}
+	if l.Responded == nil {
+		return nil
+	}
+	_, err := tx.Exec("insert or ignore into quota_response (source_key, responded) values (?,?)", key, *l.Responded)
+	return err
+}
+
+// ingestHostQuota files the samples of every other machine's spool copy (spool/hosts/<host>.jsonl, kept by the
+// sign-in sweep: quota.SaveHostSpool) as `quota` rows of that host, so the store holds every machine's week. Their
+// sessions ran elsewhere, so no account_seen rows.
+func (r *runner) ingestHostQuota() {
+	paths, err := filepath.Glob(filepath.Join(r.home, "spool", "hosts", "*.jsonl"))
+	if err != nil {
+		r.warn(true, "cannot list host spool copies: %v", err)
+		return
+	}
+	for _, path := range paths {
+		host := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+		if err := r.inTx(func(tx *sql.Tx) error { return r.hostQuotaFile(tx, host, path) }); err != nil {
+			r.warn(true, "cannot ingest %s: %v", path, err)
+		}
+	}
+}
+
+// hostQuotaFile reads one host copy from where the last read ended. The sweep rewrites the copy whole each run (a new
+// file; a tail that slides once the remote spool passes its line limit), so a byte offset alone says nothing: the
+// cursor keeps the last line read (its start in state, its hash in sha) and the read goes on after it only when that
+// line still sits there; else the copy is read from its start. A row's key is its host and content, never its place,
+// so a re-read adds nothing.
+func (r *runner) hostQuotaFile(tx *sql.Tx, host, path string) error {
+	c, err := getCursor(tx, "quota-host", path)
+	if err != nil {
+		return err
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	start := int64(0)
+	if last, err := strconv.ParseInt(c.state, 10, 64); err == nil && c.sha != "" && last >= 0 && last < c.offset &&
+		c.offset <= int64(len(b)) && sha1Hex(b[last:c.offset]) == c.sha {
+		start = c.offset
+	}
+	next, n := c, 0
+	for pos := start; pos < int64(len(b)); {
+		i := bytes.IndexByte(b[pos:], '\n')
+		if i < 0 {
+			break // a line without its newline is left for later
+		}
+		raw := b[pos : pos+int64(i)+1]
+		if l, ok := r.quotaLine(path, pos, raw, false); ok && l.RL {
+			if err := r.insertSample(tx, "quota:"+host+":"+sha1Hex(raw), host, l); err != nil {
+				return err
+			}
+		}
+		next = cursor{offset: pos + int64(len(raw)), state: strconv.FormatInt(pos, 10), sha: sha1Hex(raw)}
+		pos, n = next.offset, n+1
+	}
+	if next == c {
+		return nil
+	}
+	return saveCursor(tx, "quota-host", path, next, n)
 }
 
 // quotaChecks queues the alerts of design §5 and §8: the account guard (S1), a stale sampler, and the pace and

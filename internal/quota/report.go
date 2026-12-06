@@ -75,9 +75,10 @@ type Report struct {
 	EntWeek, EntToday  []Share
 	EntWeekUSD, EntDay float64
 	Violations         []Violation
-	EntUsage           *EntUsage           // set by the `quota` command (a live read), not by Build
-	Accounts           []AcctUse           // each login measured, listed rows by name first, then unlisted logins by hash
-	byLogin            map[string][]sample // each login's store samples, for WithLines
+	EntUsage           *EntUsage            // set by the `quota` command (a live read), not by Build
+	Accounts           []AcctUse            // each login measured, listed rows by name first, then unlisted logins by hash
+	byLogin            map[string][]sample  // each login's store samples, for WithLines
+	filed              map[string]time.Time // per other machine: its newest row in the store, so WithHosts adds only later lines
 }
 
 // Querier is a *sql.DB or a *sql.Tx.
@@ -671,17 +672,20 @@ func Build(db Querier, p Projects, now time.Time) (*Report, error) {
 
 	// A line without a seven-day share and reset measured nothing: it neither covers a request nor counts as a
 	// sample (it would read as 0%).
-	rows, err := db.Query("select ts, sample_kind, responded, seven_day_pct, epoch, five_hour_pct, five_reset, coalesce(login, '')" +
+	// Every machine's rows give each login its window (other machines' come from the sign-in sweep's copies: B2); the
+	// figures that mix logins (pace, last sample, coverage of this Mac's requests) are this Mac's rows alone.
+	rows, err := db.Query("select ts, sample_kind, responded, seven_day_pct, epoch, five_hour_pct, five_reset, coalesce(login, ''), host" +
 		" from quota left join quota_response using (source_key)" +
 		" where account = 'max' and seven_day_pct is not null and epoch is not null order by ts")
 	if err != nil {
 		return nil, err
 	}
 	var samples []sample
+	byLogin, filed := map[string][]sample{}, map[string]time.Time{}
 	for rows.Next() {
 		var s sample
-		var ts string
-		if err := rows.Scan(&ts, &s.kind, &s.responded, &s.seven, &s.reset, &s.five, &s.fiveReset, &s.login); err != nil {
+		var ts, host string
+		if err := rows.Scan(&ts, &s.kind, &s.responded, &s.seven, &s.reset, &s.five, &s.fiveReset, &s.login, &host); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -689,7 +693,16 @@ func Build(db Querier, p Projects, now time.Time) (*Report, error) {
 			rows.Close()
 			return nil, err
 		}
-		samples = append(samples, s)
+		// Each login has its own window: its figures come from its own lines alone, of any machine. The figures
+		// below them mix every login (lines from before the field name none).
+		if s.login != "" {
+			byLogin[s.login] = append(byLogin[s.login], s)
+		}
+		if host == "mac" {
+			samples = append(samples, s)
+		} else if s.ts.After(filed[host]) {
+			filed[host] = s.ts
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -698,15 +711,7 @@ func Build(db Querier, p Projects, now time.Time) (*Report, error) {
 
 	rep.AvgPerDay = avgPerDay(samples, now)
 	start := now.Add(-week)
-	// Each login has its own window: its figures come from its own lines alone. The figures above them mix every
-	// login (lines from before the field name none).
-	byLogin := map[string][]sample{}
-	for _, s := range samples {
-		if s.login != "" {
-			byLogin[s.login] = append(byLogin[s.login], s)
-		}
-	}
-	rep.byLogin = byLogin
+	rep.byLogin, rep.filed = byLogin, filed
 	newest := map[string]time.Time{} // per login: its newest sample of its own current window, if not ended yet
 	for login, ls := range byLogin {
 		cur, u := reduce(ls, now)

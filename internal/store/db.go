@@ -151,6 +151,12 @@ func Open(home string) (*sql.DB, error) {
 			return nil, err
 		}
 	}
+	// The machine a quota line was measured on: "mac" for this one's statusline and T3 reads, else the name of the
+	// sign-in sweep's copy it came from (spool/hosts/<host>.jsonl, quota.RemoteHosts).
+	if err := addColumn(db, "quota", "host", "text not null default 'mac'"); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := ensureViews(db); err != nil {
 		db.Close()
 		return nil, err
