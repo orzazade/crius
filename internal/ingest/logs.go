@@ -28,7 +28,8 @@ const datingVersion = "d3" // d3: a stamp ending in Z is UTC
 // lineVersion names what a stored log line holds besides its date. Raise it by hand when that changes: every log is
 // read again, and its stored rows take the refs the rules give now (Crius 10-17 04:23).
 // l1: a VERIFIED line keeps its recipient in refs "to"; l2: several recipients ("a, b"); l3: a bare sender and a line with no "->" (Crius 10-22)
-const lineVersion = "l3"
+// l4: a FAIL line keeps its recipients too (a crius:lead FAIL is a verdict for the project it is sent to, items.go)
+const lineVersion = "l4"
 
 func typesSum() string {
 	ts := make([]string, 0, len(store.Types))
@@ -182,7 +183,7 @@ func (r *runner) logFile(path, source string, strict bool, project string) error
 			if len(p.Refs) > 0 {
 				e.refs = p.Refs
 			}
-			if p.Type == "VERIFIED" { // the recipient: the digest counts a VERIFIED line for the lead it is to (RULES 3.4)
+			if p.Type == "VERIFIED" || p.Type == "FAIL" { // the recipient: the digest counts a VERIFIED line for the lead it is to (RULES 3.4)
 				e.to = p.To
 				if e.to == "" { // no "->": to all on this bus
 					e.to = project + ":all"
@@ -193,6 +194,11 @@ func (r *runner) logFile(path, source string, strict bool, project string) error
 			}
 			if err := r.event(tx, e); err != nil {
 				return err
+			}
+			if strict && p.Type == "DONE" && e.actor != "[redacted]" {
+				if err := r.fileDone(tx, key, e, p.Text); err != nil {
+					return err
+				}
 			}
 			if !p.DatedByGuess {
 				return nil // its date is written on the line

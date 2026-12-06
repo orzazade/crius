@@ -67,6 +67,13 @@ create table if not exists correction (
   id integer primary key, target text not null, field text not null, old_value text, new_value text not null,
   reason text not null, by text not null, ts text not null);
 create index if not exists correction_target on correction (target, field);
+-- Each independent checker's verdict on an item filed from a DONE's evidence (verdicts.go): pass 1 for a VERIFIED, 0 for
+-- a FAIL; ref is the bus line (event:<n>). The newest verdict per checker counts.
+create table if not exists verdict (
+  id integer primary key, item text not null, checker text not null, pass integer not null, ref text not null,
+  ts text not null, unique (item, ref));
+-- The DONE line (its event source_key) each such item was filed from, so a re-read files nothing twice.
+create table if not exists item_done (source text primary key, item text not null, sha text not null, ts text not null);
 create table if not exists artifact (
   path text primary key, project text, sha256 text, title text, headings text, mtime text,
   taint integer not null default 0);
@@ -156,6 +163,14 @@ func Open(home string) (*sql.DB, error) {
 	if err := addColumn(db, "quota", "host", "text not null default 'mac'"); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// An item filed from a DONE's evidence (verdicts.go): its evidence item word, the sha, who built it (the DONE's
+	// sender) and its gate, merge (3 checkers) or small (1); null on items opened by hand.
+	for _, c := range []string{"evidence_item", "sha", "builder", "gate"} {
+		if err := addColumn(db, "item", c, "text"); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	if err := ensureViews(db); err != nil {
 		db.Close()

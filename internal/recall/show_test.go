@@ -232,3 +232,28 @@ func TestFindReadsCorrectedItems(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+// A lead reads "2 of 3 checkers" on a merge item filed from a DONE's evidence.
+func TestShowAMergeItemGivesItsCheckersAndVerdicts(t *testing.T) {
+	db := open(t)
+	home := os.Getenv("CRIUS_HOME")
+	ctx := context.Background()
+	id, err := store.FileDone(ctx, db, store.DoneInput{Source: "bus:x:1", Project: "demo", Builder: "demo:builder",
+		Item: "B4 export", Sha: "abc1234", Gate: "merge", Criteria: "go test passes", TS: "2026-12-01T10:00:00Z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, who := range []string{"demo:qa", "crius:lead"} {
+		if _, err := store.FileVerdict(ctx, db, store.VerdictInput{Item: id, Checker: who, Pass: i == 0,
+			Ref: fmt.Sprint("event:", i+1), TS: fmt.Sprintf("2026-12-01T10:1%d:00Z", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	txt := show(t, home, id, false).Text()
+	for _, want := range []string{"State: open", "Builder: demo:builder", "Gate: merge",
+		"Checkers: 2 of 3 (1 pass, 1 fail; rule not met)", "demo:qa pass · event:1", "crius:lead FAIL · event:2"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("missing %q in\n%s", want, txt)
+		}
+	}
+}

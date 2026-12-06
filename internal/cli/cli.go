@@ -61,7 +61,8 @@ const usage = `usage: crius-rec init
        crius-rec quota [--json | --room]
        crius-rec find [QUERY] [--project P] [--since YYYY-MM-DD|Nd|Nh] [--kind K ...] [--active] [--waiting] [--json]
        crius-rec find QUERY --deep --project P [--since …] [--json]
-       crius-rec show ID|PROJECT [--history] [--json]
+       crius-rec show ID|PROJECT [--history] [--json]   (an item filed from a DONE's evidence shows its builder, gate,
+                 "Checkers: N of M" and each checker's newest verdict)
        crius-rec health [--json]
        crius-rec digest [--write [--print-path]]   (the goal report; --write saves it under state/digest/,
                  --print-path prints the saved path instead of the report)

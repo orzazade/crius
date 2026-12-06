@@ -226,6 +226,14 @@ func RecordAccept(db *sql.DB, in AcceptInput) (string, error) {
 	if review.session != "" && review.session == author.String {
 		return "", refused("the review %s comes from session %s, which made %s", in.Review, review.session, short(rev))
 	}
+	var sender string
+	if err := conn.QueryRowContext(ctx, "select coalesce(project, '') || ':' || coalesce(actor, '') from event where id = ?",
+		strings.TrimPrefix(in.Review, "event:")).Scan(&sender); err != nil {
+		return "", err
+	}
+	if err := mayClose(ctx, conn, in.Item, []string{sender}); err != nil {
+		return "", err
+	}
 	cj, err := json.Marshal(checks)
 	if err != nil {
 		return "", err

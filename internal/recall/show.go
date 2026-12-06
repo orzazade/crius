@@ -147,6 +147,9 @@ func showItem(ctx context.Context, db *sql.DB, s *Shown, history bool) error {
 	if taint != 0 {
 		s.add("Taint", "tainted")
 	}
+	if err := verdicts(ctx, db, s); err != nil {
+		return err
+	}
 	rows, err := db.QueryContext(ctx, "select id, state, title from item_v where parent = ? order by n", s.ID)
 	if err != nil {
 		return err
@@ -193,6 +196,31 @@ func showItem(ctx context.Context, db *sql.DB, s *Shown, history bool) error {
 		return err
 	}
 	return citing(ctx, db, s, s.ID)
+}
+
+// verdicts adds, for an item filed from a DONE's evidence, its builder, sha and gate, how many checkers it has of the
+// ones it needs, and each checker's newest verdict ("Checkers: 2 of 3 (2 pass, 0 fail)").
+func verdicts(ctx context.Context, db *sql.DB, s *Shown) error {
+	t, err := store.ItemTally(ctx, db, s.ID)
+	if err != nil || t.Builder == "" {
+		return err
+	}
+	s.add("Builder", t.Builder)
+	s.add("Sha", t.Sha)
+	s.add("Gate", t.Gate)
+	met := "rule not met"
+	if t.Met {
+		met = "rule met"
+	}
+	s.add("Checkers", fmt.Sprintf("%d of %d (%d pass, %d fail; %s)", t.Checkers, t.Need, t.Passes, t.Fails, met))
+	for _, v := range t.Verdicts {
+		word := "FAIL"
+		if v.Pass {
+			word = "pass"
+		}
+		s.add("Verdict", fmt.Sprintf("%s %s %s · %s", v.TS, v.Checker, word, v.Ref))
+	}
+	return nil
 }
 
 // acceptances adds one line per acceptance of the item, oldest first, with the check for each criterion.

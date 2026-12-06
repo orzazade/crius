@@ -26,10 +26,18 @@ A piece of work is done only when all of these hold:
    exit: 0
    where: branch demo/m3 (the URL, branch or path where the result lives)
    readback: git log -1 demo/m3 (what a checker reads there)
+   kind: small (optional: merge for code that merges, small by default)
    ```
+   crius-ingest files each such DONE as an item in record.db (the first word of `item` names it; the sender is its
+   builder) and closes it only on independent verdicts (1.4).
 4. **Checked by someone else.** QA, or Crius, re-runs the check on a clean checkout of that sha with real-shaped
    data before it is reported to the owner. A builder's own word never closes an item. With batch gates, the team's QA
    batch gate is that check and the lead merges on it; Crius does not re-run it (owner, 2026-10-25).
+   In record.db a verdict is a VERIFIED (pass) or a FAIL (fail) line at or after the DONE that names the item's word,
+   id or sha, from crius:lead (for the project it is sent to) or a qa role of the project, never from the builder. The
+   newest verdict per checker counts. A `small` item closes on one pass with more passes than fails; a `merge` item
+   needs 3 distinct checkers and more passes than fails (2 of 3 at least). A close without an acceptance from another
+   agent is refused, `crius-rec record accept` included. `crius-rec show <project>#<n>` prints the checkers and verdicts.
 5. **Live where it is meant to work.** Installed or deployed and seen working there (one live check), not only in tests.
 6. **Owner OK before anything outward-facing:** production, a public endpoint, messages as the owner, anything
    people outside the team see. Pushes: the owner's personal projects (scifi, aitch, …) push to main after the

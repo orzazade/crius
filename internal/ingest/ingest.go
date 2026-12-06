@@ -49,6 +49,9 @@ type Stats struct {
 	T3Skipped                                        map[string]int `json:",omitempty"` // t3quota.go: samples no record places, per reason
 	// DeadLinks: transcript links whose target retention deleted (transcripts.go), skipped and named in Warnings.
 	DeadLinks int `json:",omitempty"`
+	// items.go: DONE lines whose evidence filed an item, ones whose evidence opened none (named in Warnings), and items
+	// accepted by their verdicts
+	DoneFiled, DoneNoItem, ItemsAccepted int `json:",omitempty"`
 }
 
 type runner struct {
@@ -387,6 +390,7 @@ func Run(home string) (*Stats, error) {
 	r.ingestGit()
 	r.bindReviews()
 	r.ingestLogs()
+	r.bindVerdicts()
 	r.ingestFiles()
 	r.ingestQuota()
 	r.ingestSteps()
