@@ -41,10 +41,17 @@ var acctName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 // never the id, a token or an email. "" when the folder has no .claude.json or no login in it. The default folder
 // ~/.claude, Claude Code's with no CLAUDE_CONFIG_DIR, keeps it beside itself in ~/.claude.json.
 func LoginOf(dir string) (string, error) {
-	b, err := os.ReadFile(filepath.Join(dir, ".claude.json"))
+	path := filepath.Join(dir, ".claude.json")
+	_, err := os.Stat(path)
 	if h, _ := os.UserHomeDir(); errors.Is(err, os.ErrNotExist) && h != "" && samePath(dir) == samePath(filepath.Join(h, ".claude")) {
-		b, err = os.ReadFile(filepath.Join(h, ".claude.json"))
+		path = filepath.Join(h, ".claude.json")
 	}
+	return loginOfFile(path)
+}
+
+// loginOfFile is the login one .claude.json file names, as LoginOf gives it; "" when the file or its login is missing.
+func loginOfFile(path string) (string, error) {
+	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	} else if err != nil {
@@ -56,7 +63,7 @@ func LoginOf(dir string) (string, error) {
 		} `json:"oauthAccount"`
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
-		return "", fmt.Errorf("%s: %w", filepath.Join(dir, ".claude.json"), err)
+		return "", fmt.Errorf("%s: %w", path, err)
 	}
 	if c.Acct == nil || c.Acct.UUID == "" {
 		return "", nil

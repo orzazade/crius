@@ -30,7 +30,7 @@ func Spent(db Querier, p Projects, from, to time.Time, lo, hi int64) (*Spend, er
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.Query("select ts from quota where host = 'mac' and account = 'max' and seven_day_pct is not null"+
+	rows, err := db.Query("select ts from quota where host = 'mac' and account = 'max' and seven_day_pct is not null and sample_kind <> '"+UsageKind+"'"+
 		" and epoch between ? and ? order by ts", lo, hi)
 	if err != nil {
 		return nil, err

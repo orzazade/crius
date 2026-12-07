@@ -77,6 +77,10 @@ func pickAccount(home, project, want, root string) (name, dir, why string, err e
 // clock is the time the quota and bus clock checks run at; tests set it.
 var clock = time.Now
 
+// ReadMaxUsage reads a Max login's shares live through one of its config folders (quota.ReadMaxDir). crius-ingest's
+// main sets it on the Mac; nil is no read (tests, and any other caller of Run).
+var ReadMaxUsage func(dir, login string, now time.Time) (quota.MaxRead, error)
+
 // ingestQuota reads new lines of spool/quota.jsonl (written by crius-statusline) into `quota` and `account_seen`,
 // then runs the quota checks. A missing spool is not an error: the stale check alerts when sessions need one.
 func (r *runner) ingestQuota() {
@@ -90,6 +94,7 @@ func (r *runner) ingestQuota() {
 	}
 	r.ingestHostQuota() // the other machines' samples, from the sign-in sweep's copies
 	r.ingestT3Quota()   // T3 threads run no statusline: their samples come from T3's own logs
+	r.ingestMaxUsage()  // every Max login's share read live, with no session at all
 	// Every session's account, also of sessions seen by the statusline before their transcript was read.
 	if err := r.inTx(measuredAccount); err != nil {
 		r.warn(true, "session accounts: %v", err)
@@ -472,7 +477,7 @@ func (r *runner) pauseChecks(tx *sql.Tx, rep *quota.Report, as *quota.Accounts) 
 					old += ": unknown, not room"
 				}
 			}
-			sampler := "the statusline sampler"
+			sampler := "the statusline sampler and the Max usage read (ingest.log)"
 			if quota.IsT3Entry(st) {
 				sampler = "the T3 quota reader"
 			}

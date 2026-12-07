@@ -698,7 +698,7 @@ func Build(db Querier, p Projects, now time.Time) (*Report, error) {
 		if s.login != "" {
 			byLogin[s.login] = append(byLogin[s.login], s)
 		}
-		if host == "mac" {
+		if host == "mac" && s.kind != UsageKind { // a usage read is of one login, whether this Mac used it or not
 			samples = append(samples, s)
 		} else if s.ts.After(filed[host]) {
 			filed[host] = s.ts
@@ -860,8 +860,11 @@ func Build(db Querier, p Projects, now time.Time) (*Report, error) {
 			rep.SpentAt = t
 		}
 	}
+	// A session on no known Max login may be on any of them: every listed Max login measured within Gap of its request
+	// (the usage read, from any source) leaves nothing of it unmeasured, whatever its persona's lines say (12-07 05:09).
+	everyLogin := everyMaxLogin(p.Accounts, measuredNewest(byLogin, now))
 	for persona, t := range newestOpen {
-		if now.Sub(t) > Gap {
+		if now.Sub(t) > Gap || !everyLogin.IsZero() && t.Sub(everyLogin) <= Gap {
 			continue
 		}
 		switch last := lastLine[persona]; {
@@ -1259,6 +1262,48 @@ func (r *Report) staleAt(entry string, t time.Time) {
 	r.StaleAt[entry] = t
 }
 
+// everyMaxLogin is the oldest of the listed Max logins' newest samples of their current window: zero when there is no
+// Max row, one is signed into no login (nothing reads its share) or one has no such sample.
+func everyMaxLogin(as *Accounts, newest map[string]time.Time) time.Time {
+	var oldest time.Time
+	if as == nil {
+		return oldest
+	}
+	for _, a := range as.Rows {
+		if a.Plan != "max" {
+			continue
+		}
+		t, ok := newest[a.Login]
+		if a.Login == "" || !ok {
+			return time.Time{}
+		}
+		if oldest.IsZero() || t.Before(oldest) {
+			oldest = t
+		}
+	}
+	return oldest
+}
+
+// measuredNewest is each login's newest measurement of its current window (a sample that came with a response, or a
+// usage read): a heartbeat only repeats an old reading, so it measures no request (round 2 review).
+func measuredNewest(byLogin map[string][]sample, now time.Time) map[string]time.Time {
+	out := map[string]time.Time{}
+	for login, ss := range byLogin {
+		ss = append([]sample(nil), ss...)
+		sort.SliceStable(ss, func(i, j int) bool { return ss[i].ts.Before(ss[j].ts) })
+		cur, u := reduce(ss, now)
+		if !u.Ended.IsZero() {
+			continue
+		}
+		for _, s := range cur {
+			if s.measured() && s.ts.After(out[login]) {
+				out[login] = s.ts
+			}
+		}
+	}
+	return out
+}
+
 // staleReason opens the Reasons line of each Stale entry.
 const staleReason = "stale sampler, open sessions of "
 
@@ -1301,10 +1346,17 @@ func (rep *Report) loginStale(newest map[string]time.Time) {
 			if rep.Ended.IsZero() {
 				last = rep.LastSample
 			}
-			for _, t := range newest {
-				if t.After(last) {
-					last = t
+			// A measured line of any login, or every Max login read (everyMaxLogin): a usage read of one login says nothing
+			// of a request that may be on another.
+			for l2, ss := range rep.byLogin {
+				for _, s := range ss {
+					if s.kind != UsageKind && s.measured() && !s.ts.Before(began[l2]) && s.ts.After(last) {
+						last = s.ts
+					}
 				}
+			}
+			if t := everyMaxLogin(rep.as, measuredNewest(rep.byLogin, now)); t.After(last) {
+				last = t
 			}
 		}
 		if rep.newestMax[l].Sub(last) <= Gap { // no request of the login went unmeasured for longer than Gap

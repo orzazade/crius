@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
@@ -306,9 +307,14 @@ func keychainService(dir string) string {
 }
 
 // KeychainLogin returns the login of the Claude Code config dir from the macOS keychain, read-only.
-func KeychainLogin(dir string) func() ([]byte, error) {
+func KeychainLogin(dir string) func() ([]byte, error) { return keychainItem(keychainService(dir)) }
+
+// keychainItem returns the keychain item service, read-only. A read that hangs is killed after MaxBudget.
+func keychainItem(service string) func() ([]byte, error) {
 	return func() ([]byte, error) {
-		out, err := exec.Command("security", "find-generic-password", "-s", keychainService(dir), "-w").Output()
+		ctx, cancel := context.WithTimeout(context.Background(), MaxBudget)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "security", "find-generic-password", "-s", service, "-w").Output()
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && ee.ExitCode() == 44 { // errSecItemNotFound
 			return nil, ErrNoLogin

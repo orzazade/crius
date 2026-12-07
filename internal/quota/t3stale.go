@@ -145,7 +145,19 @@ func (rep *Report) t3Stale(newest, began map[string]time.Time, judged map[string
 		}
 	}
 	logins := make([]string, 0, len(on))
+	measured, covered := measuredNewest(rep.byLogin, rep.Now), map[string]bool{}
 	for l := range on {
+		var last time.Time // the newest request of the login's open T3 sessions
+		for _, s := range on[l] {
+			if s.last.After(last) {
+				last = s.last
+			}
+		}
+		// A measurement of the login (the usage read, any source) within Gap of that request measured it: a quiet reader
+		// is then no blind guard (12-07 05:09). Events read and not filed still say the reader is broken.
+		if m, ok := measured[l]; ok && last.Sub(m) <= Gap {
+			covered[l] = true
+		}
 		if !judged[l] {
 			logins = append(logins, l)
 		}
@@ -189,7 +201,7 @@ func (rep *Report) t3Stale(newest, began map[string]time.Time, judged map[string
 					quiet = s
 				}
 			}
-			if quiet == nil || readSince(on[l], quiet.first) {
+			if quiet == nil || covered[l] || readSince(on[l], quiet.first) {
 				continue
 			}
 			entry = name + t3Entry + "sessions ran from " + when(quiet.first) + " with no seven-day rate_limit_event read"
