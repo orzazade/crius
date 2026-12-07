@@ -1,12 +1,14 @@
 package quota
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -141,6 +143,7 @@ const MaxBudget = 5 * time.Second
 var (
 	maxKeychain = keychainItem
 	maxGet      = UsageGet
+	securityRun = runSecurity
 )
 
 // ReadMaxDir reads login's shares live through config folder dir: the keychain item Claude Code keeps for the folder
@@ -149,6 +152,9 @@ var (
 // ~/.claude.json for the default item) names login: a sign-in of another login is never filed as this one. Each try is
 // bounded by MaxBudget.
 func ReadMaxDir(dir, login string, now time.Time) (MaxRead, error) {
+	if err := keychainOpen(); err != nil {
+		return MaxRead{}, err
+	}
 	type item struct{ service, signIn string }
 	items := []item{{keychainService(dir), filepath.Join(dir, ".claude.json")}}
 	if h, err := os.UserHomeDir(); err == nil && samePath(dir) == samePath(filepath.Join(h, ".claude")) {
@@ -180,4 +186,31 @@ func ReadMaxDir(dir, login string, now time.Time) (MaxRead, error) {
 		}
 	}
 	return MaxRead{}, errors.New(strings.Join(errs, "; "))
+}
+
+// runSecurity runs the security tool with args, bounded by MaxBudget.
+func runSecurity(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), MaxBudget)
+	defer cancel()
+	return exec.CommandContext(ctx, "security", args...).Output()
+}
+
+// keychainOpen says whether the default keychain (where Claude Code keeps its sign-ins) is unlocked. A read from a
+// locked keychain would pop a password dialog on the owner's screen every 10 min; show-keychain-info fails at once on a
+// locked one, with no dialog (tried on a test keychain 12-07: exit 152), so the read is skipped with this reason.
+// security has no flag that forbids a dialog. An item whose access list does not trust security would still ask: that
+// read blocks, and MaxBudget kills it (live 12-07: every Max item answered in under 2 s, no dialog).
+func keychainOpen() error {
+	out, err := securityRun("default-keychain")
+	if err != nil {
+		return fmt.Errorf("no default keychain: %v", err)
+	}
+	path := strings.Trim(strings.TrimSpace(string(out)), `"`)
+	if path == "" {
+		return errors.New("no default keychain")
+	}
+	if _, err := securityRun("show-keychain-info", path); err != nil {
+		return fmt.Errorf("the keychain is locked or not readable (%v): not read, so no dialog asks for its password", err)
+	}
+	return nil
 }

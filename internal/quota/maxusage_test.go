@@ -1,6 +1,8 @@
 package quota
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -114,6 +116,7 @@ func TestReadMaxDirReadsOnlyASignInOfTheRowsLogin(t *testing.T) {
 	var asked []string
 	oldK, oldG := maxKeychain, maxGet
 	t.Cleanup(func() { maxKeychain, maxGet = oldK, oldG })
+	openKeychain(t)
 	maxKeychain = func(service string) func() ([]byte, error) {
 		return func() ([]byte, error) {
 			asked = append(asked, service)
@@ -159,5 +162,65 @@ func TestTheHighestSevenDayWindowIsTheShare(t *testing.T) {
 	m, err := ParseMaxUsage([]byte(body), mNow)
 	if err != nil || m.SevenPct != 91 || !m.SevenReset.Equal(time.Date(2026, 10, 20, 22, 0, 0, 0, time.UTC)) {
 		t.Fatalf("got %v at %v, %v; want 91 at 10-20 22:00", m.SevenPct, m.SevenReset, err)
+	}
+}
+
+// The read runs every 10 min from launchd and must never pop a dialog on the owner's screen: a locked keychain would ask
+// for its password, so the read first asks whether the default keychain is open (show-keychain-info fails at once,
+// without a dialog, on a locked one) and skips with a reason when it is not (Lead review).
+func TestALockedKeychainIsSkippedWithoutAsking(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".claude-x")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".claude.json"), []byte(`{"oauthAccount":{"accountUuid":"u-fake-1"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	login, _ := LoginOf(dir)
+	var ran [][]string
+	oldS, oldK, oldG := securityRun, maxKeychain, maxGet
+	t.Cleanup(func() { securityRun, maxKeychain, maxGet = oldS, oldK, oldG })
+	locked := true
+	securityRun = func(args ...string) ([]byte, error) {
+		ran = append(ran, args)
+		switch {
+		case len(args) == 1 && args[0] == "default-keychain":
+			return []byte(`    "/fake/login.keychain-db"` + "\n"), nil
+		case len(args) == 2 && args[0] == "show-keychain-info" && args[1] == "/fake/login.keychain-db":
+			if locked {
+				return nil, errors.New("exit status 152")
+			}
+			return []byte("Keychain ... no-timeout\n"), nil
+		}
+		return nil, fmt.Errorf("unexpected security %q", args)
+	}
+	asked := 0
+	maxKeychain = func(string) func() ([]byte, error) {
+		return func() ([]byte, error) { asked++; return []byte(`{"claudeAiOauth":{"accessToken":"x"}}`), nil }
+	}
+	maxGet = func(string) (int, []byte, error) { return 200, []byte(maxReply), nil }
+	if _, err := ReadMaxDir(dir, login, mNow); err == nil || !strings.Contains(err.Error(), "keychain is locked") || asked != 0 {
+		t.Fatalf("locked: %v, items read %d; want a skip naming the locked keychain and no item read", err, asked)
+	}
+	locked = false
+	if m, err := ReadMaxDir(dir, login, mNow); err != nil || m.SevenPct != 97 || asked != 1 {
+		t.Fatalf("open: %v %v, items read %d", m, err, asked)
+	}
+	if len(ran) < 2 || ran[0][0] != "default-keychain" || ran[1][0] != "show-keychain-info" {
+		t.Errorf("security calls %q", ran)
+	}
+}
+
+// openKeychain fakes an unlocked default keychain: no test runs the real security tool.
+func openKeychain(t *testing.T) {
+	old := securityRun
+	t.Cleanup(func() { securityRun = old })
+	securityRun = func(args ...string) ([]byte, error) {
+		if len(args) == 1 && args[0] == "default-keychain" {
+			return []byte(`"/fake/login.keychain-db"`), nil
+		}
+		return nil, nil
 	}
 }
