@@ -1,0 +1,52 @@
+#!/bin/bash
+# box-never-sleep apply|undo|check: keep a Linux team box (Legion, ThinkPad) from sleeping (PLAN Phase 2 item 1,
+# owner OK 2026-12-07). Run it on the box as crius (passwordless sudo there).
+#   apply  masks the sleep targets that are not masked yet and writes their names to the record, so undo puts
+#          back exactly the state before apply. Refuses when a record exists (a second apply would lose the undo).
+#   undo   unmasks the units named in the record and removes it.
+#   check  exits 0 only when every sleep target is masked and logind ignores the lid; prints each failure.
+# Touches no running service: masking a target only stops future sleep requests.
+set -u -o pipefail
+targets=(sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target)
+rec=${CRIUS_NEVER_SLEEP_REC:-/var/lib/crius/never-sleep.masked}
+
+state() { systemctl show -p LoadState --value "$1"; }
+
+check() {
+  local bad=0 t s lid cfg
+  for t in "${targets[@]}"; do
+    s=$(state "$t") || { echo "FAIL $t: systemctl show failed"; bad=1; continue; }
+    [ "$s" = masked ] || { echo "FAIL $t LoadState=$s"; bad=1; }
+  done
+  cfg=$(systemd-analyze cat-config systemd/logind.conf) || { echo "FAIL logind.conf: systemd-analyze failed"; return 1; }
+  lid=$(printf '%s\n' "$cfg" | /usr/bin/grep -E '^[[:space:]]*HandleLidSwitch=' | tail -n 1 | cut -d= -f2-)
+  [ "$lid" = ignore ] || { echo "FAIL HandleLidSwitch=${lid:-default (suspend)}"; bad=1; }
+  [ $bad = 0 ] && echo "OK never-sleep: ${#targets[@]} sleep targets masked, lid ignored"
+  return $bad
+}
+
+case "${1:-}" in
+apply)
+  [ -e "$rec" ] && { echo "box-never-sleep: already applied ($rec); run undo first" >&2; exit 2; }
+  new=()
+  for t in "${targets[@]}"; do
+    s=$(state "$t") || { echo "box-never-sleep: systemctl show $t failed" >&2; exit 1; }
+    [ "$s" = masked ] || new+=("$t")
+  done
+  sudo mkdir -p "$(dirname "$rec")" || exit 1
+  printf '%s\n' ${new[@]+"${new[@]}"} | sudo tee "$rec" >/dev/null || exit 1
+  if [ ${#new[@]} -gt 0 ]; then sudo systemctl mask "${new[@]}" || exit 1; fi
+  echo "masked: ${new[*]:-none (all were masked already)}"
+  check
+  ;;
+undo)
+  [ -e "$rec" ] || { echo "box-never-sleep: nothing to undo ($rec missing)" >&2; exit 2; }
+  m=()
+  while IFS= read -r t; do [ -n "$t" ] && m+=("$t"); done < "$rec"
+  if [ ${#m[@]} -gt 0 ]; then sudo systemctl unmask "${m[@]}" || exit 1; fi
+  sudo rm -f -- "$rec" || exit 1
+  echo "unmasked: ${m[*]:-none}"
+  ;;
+check) check ;;
+*) echo "usage: box-never-sleep apply|undo|check" >&2; exit 2 ;;
+esac
