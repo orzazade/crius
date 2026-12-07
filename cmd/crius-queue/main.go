@@ -156,7 +156,7 @@ func run(home string, now time.Time, args []string, out io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(out, "[queue %s] %s\n", id, strings.TrimSpace(text))
-		return nil
+		return allowGuarded(out, home, now, id, text, *by)
 	case "cards":
 		asJSON := fs.Bool("json", false, "")
 		if err := fs.Parse(args[1:]); err != nil || fs.NArg() > 0 || !*asJSON {

@@ -4,8 +4,9 @@
 // session is doing instead of guessing from its screen (docs/notes/OPENRIG-LESSONS.md, row A).
 //
 // It must never get in the session's way: it prints nothing on stdout (Claude Code would put it in the model's
-// context), and it exits 0 on its own errors (exit 2 would block the prompt or the tool). The one exception is a
-// PreToolUse write into the bus folder itself: it prints Claude Code's deny JSON naming bus-post (busguard.go). Its errors go to
+// context), and it exits 0 on its own errors (exit 2 would block the prompt or the tool). The two exceptions are a
+// PreToolUse write into the bus folder itself: it prints Claude Code's deny JSON naming bus-post (busguard.go); and,
+// while $CRIUS_HOME/state/guard.on exists, a destructive Bash command the owner has not allowed once (guardhook.go). Its errors go to
 // ~/.crius/logs/crius-hook.log, which wakewatch reads, or to stderr when that log cannot be written.
 package main
 
@@ -49,8 +50,15 @@ func main() {
 	// The one refusal: a write into the bus folder itself, which must go through bus-post (busguard.go). The event is
 	// still recorded below; the session's next event moves its state on.
 	if in.Event == "PreToolUse" {
-		if _, err := denyBusWrite(raw, in.ToolName, in.Cwd); err != nil {
+		denied, err := denyBusWrite(raw, in.ToolName, in.Cwd)
+		if err != nil {
 			fail(err)
+		}
+		// The second refusal: a destructive command the owner has not allowed once (guardhook.go), while the guard is on.
+		if !denied {
+			if _, err := denyDestructive(raw, in.SessionID, in.ToolName, in.Cwd, at); err != nil {
+				fail(err)
+			}
 		}
 	}
 	if err := record(in, at); err != nil {
