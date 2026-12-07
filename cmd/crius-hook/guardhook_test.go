@@ -29,16 +29,23 @@ func bashCall(t *testing.T, session, command string) string {
 	return bashIn(t, "bypassPermissions", session, "/w/repo", command)
 }
 
-// guardWorld is a hook world whose personal settings ask before `git branch -D *` and before a prod command, with the
-// guard switched on.
-// tenv is the hook environment of a T3 thread.
-func tenv(w world) []string { return append(w.env(), "T3CODE_THREAD_ID=mcp:t-1") }
+// tenv is the hook environment of a T3 thread started in the project folder home/repo, whose own settings have a
+// permissions block (so Claude Code drops the ask rules there).
+func tenv(w world) []string { return tenvIn(w, filepath.Join(w.home, "repo")) }
 
+// tenvIn is the hook environment of a T3 thread started in project folder dir.
+func tenvIn(w world, dir string) []string {
+	return append(w.env(), "T3CODE_THREAD_ID=mcp:t-1", "CLAUDE_PROJECT_DIR="+dir)
+}
+
+// guardWorld is a hook world whose personal settings ask before `git branch -D *` and before a prod command, with the
+// guard switched on, and a project folder home/repo whose own settings have a permissions block.
 func guardWorld(t *testing.T) world {
 	w := newWorld(t)
 	testutil.Write(t, filepath.Join(w.home, ".claude", "settings.json"),
 		`{"permissions":{"ask":["Bash(git branch -D *)","Bash(kubectl *prod*)"]}}`)
 	testutil.Write(t, filepath.Join(w.crius, "state", "guard.on"), "")
+	testutil.Write(t, filepath.Join(w.home, "repo", ".claude", "settings.json"), `{"permissions":{"ask":["Bash(echo *)"]}}`)
 	if err := os.MkdirAll(filepath.Join(w.crius, "bus"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -250,5 +257,64 @@ func TestGuardAsksAgainWhenTheInboxRowIsClosed(t *testing.T) {
 	deniedFor(t, hookOut(t, tenv(w), bashCall(t, "sess-1", "git branch -D old")))
 	if ids := cards(t, w); len(ids) != 2 {
 		t.Fatalf("want a new card after the row closed, got %v", ids)
+	}
+}
+
+// G1 option A (Crius, 2026-12-07): the guard refuses only where Claude Code drops the ask rules, a project whose own
+// settings have a permissions block. In a plain project T3's own approval asks the owner, so the guard stays out: no
+// refusal, no card, no second tap.
+func TestGuardLeavesPlainProjectsToT3Approval(t *testing.T) {
+	w := guardWorld(t)
+	plain := filepath.Join(w.home, "plain")
+	none := filepath.Join(w.home, "none") // no .claude folder at all
+	testutil.Write(t, filepath.Join(plain, ".claude", "settings.json"), `{"hooks":{},"env":{}}`)
+	if err := os.MkdirAll(none, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{plain, none} {
+		if out := hookOut(t, tenvIn(w, dir), bashCall(t, "sess-1", "git branch -D old")); out != "" {
+			t.Fatalf("plain project %s: want no decision (T3 approval asks), got %q", filepath.Base(dir), out)
+		}
+	}
+	if ids := cards(t, w); len(ids) != 0 {
+		t.Fatalf("plain project posted cards %v", ids)
+	}
+}
+
+// Where the project drops the ask rules the guard refuses: a permissions block in settings.json or settings.local.json,
+// an empty block, an unreadable project settings file (fail closed), a session started in a subfolder of such a repo, and
+// no CLAUDE_PROJECT_DIR at all. The call's cwd never decides: it moves with cd.
+func TestGuardRefusesWhereTheProjectDropsAsks(t *testing.T) {
+	w := guardWorld(t)
+	local := filepath.Join(w.home, "local")
+	testutil.Write(t, filepath.Join(local, ".claude", "settings.local.json"), `{"permissions":{"allow":["Bash(ls)"]}}`)
+	null := filepath.Join(w.home, "null")
+	testutil.Write(t, filepath.Join(null, ".claude", "settings.json"), `{"permissions":null}`)
+	empty := filepath.Join(w.home, "empty")
+	testutil.Write(t, filepath.Join(empty, ".claude", "settings.json"), `{"permissions":{}}`)
+	broken := filepath.Join(w.home, "broken")
+	testutil.Write(t, filepath.Join(broken, ".claude", "settings.json"), `{"permissions":`)
+	gitRepo := filepath.Join(w.home, "gitrepo")
+	testutil.Write(t, filepath.Join(gitRepo, ".git", "HEAD"), "ref: refs/heads/main\n")
+	testutil.Write(t, filepath.Join(gitRepo, ".claude", "settings.json"), `{"permissions":{"ask":["Bash(echo *)"]}}`)
+	sub := filepath.Join(gitRepo, "a", "b")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{filepath.Join(w.home, "repo"), local, null, empty, broken, sub, "repo"} {
+		if r := deniedFor(t, hookOut(t, tenvIn(w, dir), bashCall(t, "sess-1", "git branch -D old"))); r == "" {
+			t.Fatalf("project %s drops asks, but the guard let it through", dir)
+		}
+	}
+	plain := filepath.Join(w.home, "plain-cwd")
+	if err := os.MkdirAll(plain, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	noProject := append(w.env(), "T3CODE_THREAD_ID=mcp:t-1")
+	if r := deniedFor(t, hookOut(t, noProject, bashIn(t, "bypassPermissions", "sess-2", plain, "git branch -D old"))); r == "" {
+		t.Fatal("no CLAUDE_PROJECT_DIR and a plain cwd (after cd): the guard let it through")
+	}
+	if out := hookOut(t, tenvIn(w, plain), bashIn(t, "bypassPermissions", "sess-3", local, "git branch -D old")); out != "" {
+		t.Fatalf("plain project, cwd in a lost one: the cwd decided, got %q", out)
 	}
 }

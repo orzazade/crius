@@ -82,6 +82,62 @@ func SettingsFiles(home, configDir string) []string {
 	return files
 }
 
+// AsksLost reports whether a session started in project dir loses Claude Code's ask rules in a T3 thread: its
+// .claude/settings.json or .claude/settings.local.json has a permissions block (any content; seen 2026-12-07 with an
+// ask list, ARCHITECTURE.md §8). Elsewhere the ask rules hold and T3's own approval is the owner's one tap. A file that
+// exists but cannot be read or parsed counts as lost: guarding once too often costs a tap, missing a hole costs data.
+// A session started in a subfolder is checked up to its git root too (not measured; over-guarding only costs a tap).
+func AsksLost(dir string) (bool, error) {
+	if dir == "" || !filepath.IsAbs(dir) {
+		return true, nil // no project folder known (a relative one would follow the cwd): guard
+	}
+	for _, d := range projectDirs(filepath.Clean(dir)) {
+		if lost, err := projectAsksLost(d); lost || err != nil {
+			return true, err
+		}
+	}
+	return false, nil
+}
+
+// projectDirs are dir and, when dir is inside a git work tree, every folder above it up to that tree's root. The home
+// folder is never added above the start folder: its .claude/settings.json is user settings. A session started in the
+// home folder itself does read it as its project settings, so there it counts.
+func projectDirs(dir string) []string {
+	home, _ := os.UserHomeDir()
+	dirs := []string{dir}
+	for d := dir; ; d = filepath.Dir(d) {
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			return dirs
+		}
+		up := filepath.Dir(d)
+		if up == d || up == home {
+			return dirs[:1] // no git root below home: only the start folder is the project
+		}
+		dirs = append(dirs, up)
+	}
+}
+
+func projectAsksLost(dir string) (bool, error) {
+	for _, name := range []string{"settings.json", "settings.local.json"} {
+		p := filepath.Join(dir, ".claude", name)
+		raw, err := os.ReadFile(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return true, err
+		}
+		var s map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return true, fmt.Errorf("%s: %w", p, err)
+		}
+		if _, ok := s["permissions"]; ok { // any block, even null or empty: not measured, so guard
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // glob turns a permission pattern into an anchored regexp: * is any text, and the old "cmd:*" form means cmd and
 // anything after it.
 func glob(p string) *regexp.Regexp {

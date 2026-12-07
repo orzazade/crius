@@ -26,8 +26,9 @@ func guardOn(crius string) (bool, error) {
 
 // denyDestructive refuses a Bash command that matches a guarded rule (package guard) unless the owner allowed that exact
 // command in this session once; a new refusal posts a NEED-OWNER card to crius:lead. Only T3 threads are guarded
-// (T3CODE_THREAD_ID set, bypassPermissions mode): the answer is sent to that thread, and elsewhere Claude Code's own
-// ask prompt still stands. The allowed call gets an explicit allow, so Claude Code does not ask a second time. It
+// (T3CODE_THREAD_ID set, bypassPermissions mode), and only where the session's project settings make Claude Code drop
+// the ask rules (guard.AsksLost on CLAUDE_PROJECT_DIR; none set counts as lost): the answer is sent to that thread,
+// and elsewhere Claude Code's own ask (T3's approval) is the one tap. The allowed call gets an explicit allow, so Claude Code does not ask a second time. It
 // returns whether it refused.
 func denyDestructive(raw []byte, session, tool, cwd string, now time.Time) (bool, error) {
 	if tool != "Bash" {
@@ -50,21 +51,27 @@ func denyDestructive(raw []byte, session, tool, cwd string, now time.Time) (bool
 	if on, err := guardOn(crius); !on {
 		return false, err
 	}
+	// The project folder is where the session started; the call's cwd moves with cd, so it never decides.
+	var errs []error
+	if lost, err := guard.AsksLost(os.Getenv("CLAUDE_PROJECT_DIR")); err != nil {
+		errs = append(errs, fmt.Errorf("guard: project settings not read, guarded: %w", err))
+	} else if !lost {
+		return false, nil // the ask rules hold here: T3's own approval asks the owner
+	}
 	home, _ := os.UserHomeDir()
 	rules, err := guard.LoadRules(guard.SettingsFiles(home, os.Getenv("CLAUDE_CONFIG_DIR")))
 	if err != nil {
-		return false, fmt.Errorf("guard: rules not read, nothing guarded: %w", err)
+		return false, errors.Join(append(errs, fmt.Errorf("guard: rules not read, nothing guarded: %w", err))...)
 	}
 	rule, hit, err := guard.Match(rules, in.Input.Command)
 	if err != nil || !hit {
-		return false, err
+		return false, errors.Join(append(errs, err)...)
 	}
 	st := guard.Store{Dir: filepath.Join(crius, "state", "guard"), RowClosed: rowClosed(crius)}
-	var errs []error
 	if ok, err := st.Consume(session, in.Input.Command, now); err != nil {
 		errs = append(errs, fmt.Errorf("guard: allow not read, refused: %w", err)) // never let through on an error
 	} else if ok {
-		return false, decide("allow", "allowed once by the owner (crius-guard)")
+		return false, errors.Join(append(errs, decide("allow", "allowed once by the owner (crius-guard)"))...)
 	}
 	a, fresh, err := st.Ask(guard.Ask{Session: session, Thread: thread, Command: in.Input.Command,
 		Host: guard.Host(), Cwd: cwd, Rule: rule.Pattern}, now)
