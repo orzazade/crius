@@ -42,12 +42,13 @@ func (t *tally) add(r score.Row, s *score.Spend) {
 // bus line this or last ISO week, most checked results first, at most maxTeams, then a total over every team.
 // Columns: checked results, the share of DONE claims a check backs, tokens per checked result, the share of spend
 // above 100K context (B7), owner asks, escapes.
-// The first report of an ISO week (Monday 09:00; the last report, since, is from an earlier week or there is none)
-// shows last week against the average of the 4 weeks before it, as the plan's kill rules compare; this week has
-// barely started then, and a late or skipped 09:00 run still gets the comparison. The other reports show this week so
-// far, last week's checked results in brackets. A source that does not exist prints n/a, never 0; the last line says
-// why, and what the counts leave out. nil with no error: no board was built (a test of another section).
-func scoreboard(b *score.Board, err error, since, now time.Time) []string {
+// Until a saved report of this ISO week has compared last week (compared; cli reads it from the saved reports), a
+// report shows last week against the average of the 4 weeks before it, as the plan's kill rules compare: the Monday
+// 09:00 report, or the first after it when that run failed or was late; a manual report that did not compare does not
+// use it up. The other reports show this week so far, last week's checked results in brackets. A source that does not
+// exist prints n/a, never 0; the last line says why, and what the counts leave out. nil with no error: no board was
+// built (a test of another section).
+func scoreboard(b *score.Board, err error, compared string, now time.Time) []string {
 	if err != nil {
 		return []string{"", "## Scoreboard", "  n/a: " + err.Error()}
 	}
@@ -56,7 +57,7 @@ func scoreboard(b *score.Board, err error, since, now time.Time) []string {
 	}
 	week := func(days int) string { return score.Week(now.AddDate(0, 0, days).Format("2006-01-02")) }
 	cur, last := week(0), week(-7)
-	weekly := since.IsZero() || score.Week(since.In(now.Location()).Format("2006-01-02")) != cur
+	weekly := compared != last
 	shown, base := cur, []string{last}
 	title := "## Scoreboard (" + cur + " so far; teams with bus lines this or last week)"
 	if weekly {
@@ -91,6 +92,15 @@ func scoreboard(b *score.Board, err error, since, now time.Time) []string {
 			allBase.add(r, s)
 		}
 	}
+	for k, s := range b.BigContext { // spend filed under no project counts in the all-teams share (review P3)
+		switch w, p, _ := strings.Cut(k, " "); {
+		case p != "":
+		case w == shown:
+			allShown.usd, allShown.aboveUSD = allShown.usd+s.USD, allShown.aboveUSD+s.AboveUSD
+		case inBase[w]:
+			allBase.usd, allBase.aboveUSD = allBase.usd+s.USD, allBase.aboveUSD+s.AboveUSD
+		}
+	}
 	seen := map[string]bool{}
 	var teams []string
 	for k := range b.Active {
@@ -115,8 +125,25 @@ func scoreboard(b *score.Board, err error, since, now time.Time) []string {
 	})
 
 	esc := b.Missing["escapes"] == ""
+	// with no source of ticket passes at all the checked results are not counted whole: n/a (review P3)
+	passRead := b.Missing["runs"] == "" || b.Missing["tickets"] == "" || b.Missing["transcripts"] == ""
+	count := func(n int) string {
+		if !passRead {
+			return "n/a"
+		}
+		return fmt.Sprint(n)
+	}
+	avg := func(n int) string {
+		if !passRead {
+			return "n/a"
+		}
+		return fmt.Sprintf("%.1f", float64(n)/float64(len(base)))
+	}
 	share := func(t *tally) string {
-		if t.dones == 0 {
+		switch {
+		case !passRead:
+			return "n/a"
+		case t.dones == 0:
 			return "-"
 		}
 		return fmt.Sprintf("%.0f%%", float64(t.checked)*100/float64(t.dones))
@@ -143,16 +170,16 @@ func scoreboard(b *score.Board, err error, since, now time.Time) []string {
 			if esc {
 				e = fmt.Sprint(s.escapes)
 			}
-			return fmt.Sprintf("  %s: checked %d (last wk %d) · DONEs checked %s · tok/checked %s · ctx>100K %s · asks %d · escapes %s",
-				name, s.checks, z.checks, share(s), perCheck(s), ctx(s), s.asks, e)
+			return fmt.Sprintf("  %s: checked %s (last wk %s) · DONEs checked %s · tok/checked %s · ctx>100K %s · asks %d · escapes %s",
+				name, count(s.checks), count(z.checks), share(s), perCheck(s), ctx(s), s.asks, e)
 		}
 		n := float64(len(base))
 		e := "n/a"
 		if esc {
 			e = fmt.Sprintf("%d (%.1f)", s.escapes, float64(z.escapes)/n)
 		}
-		return fmt.Sprintf("  %s: checked %d (%.1f) · DONEs checked %s (%s) · tok/checked %s (%s) · ctx>100K %s (%s) · asks %d (%.1f) · escapes %s",
-			name, s.checks, float64(z.checks)/n, share(s), share(z), perCheck(s), perCheck(z), ctx(s), ctx(z), s.asks, float64(z.asks)/n, e)
+		return fmt.Sprintf("  %s: checked %s (%s) · DONEs checked %s (%s) · tok/checked %s (%s) · ctx>100K %s (%s) · asks %d (%.1f) · escapes %s",
+			name, count(s.checks), avg(z.checks), share(s), share(z), perCheck(s), perCheck(z), ctx(s), ctx(z), s.asks, float64(z.asks)/n, e)
 	}
 	for i, p := range teams {
 		if i == maxTeams {
@@ -173,14 +200,14 @@ func scoreboard(b *score.Board, err error, since, now time.Time) []string {
 	if q := b.Missing["queue"]; q != "" {
 		na = append(na, "owner asks count bus lines only: "+q)
 	}
-	var passes []string
+	var noPass []string
 	for _, k := range []string{"runs", "tickets", "transcripts"} {
 		if m := b.Missing[k]; m != "" {
-			passes = append(passes, m)
+			noPass = append(noPass, m)
 		}
 	}
-	if len(passes) > 0 {
-		na = append(na, "ticket passes n/a: "+strings.Join(passes, ", "))
+	if len(noPass) > 0 {
+		na = append(na, "ticket passes n/a: "+strings.Join(noPass, ", "))
 	}
 	if na = append(na, b.Partial...); len(na) > 0 {
 		out = append(out, "  gaps: "+strings.Join(na, " · "))

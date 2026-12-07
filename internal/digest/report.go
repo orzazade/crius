@@ -50,6 +50,7 @@ type Input struct {
 	Health   *recall.Health
 	Digest   string       // the combined waiter's digest file of routine bus lines; "": not counted
 	Lost     []string     // entries of the last report's numbers that could not be read; each makes the report partial
+	Compared string       // the week a saved report of this ISO week already compared with the 4 before it; "": none
 	Board    *score.Board // the scoreboard numbers (crius-score); nil with BoardErr nil: no scoreboard section
 	BoardErr error        // why the board could not be read: the section says so and the report is partial
 }
@@ -190,7 +191,7 @@ func Build(db *sql.DB, in Input, now time.Time) (*Report, error) {
 		status = "partial"
 		reasons = append(reasons, "scoreboard not read: "+in.BoardErr.Error())
 	}
-	board := scoreboard(in.Board, in.BoardErr, in.Since, now)
+	board := scoreboard(in.Board, in.BoardErr, in.Compared, now)
 	r.Status = status
 	head := []string{fmt.Sprintf("# Goal report · %s · status %s", now.Format("2006-01-02 15:04"), status)}
 	for _, why := range reasons {

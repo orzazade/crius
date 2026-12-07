@@ -27,7 +27,7 @@ func board() *score.Board {
 		Active:  map[string]bool{"2026-W46 acme": true, "2026-W47 old": true, "2026-W48 acme": true, "2026-W49 acme": true, "2026-W49 bolt": true},
 		Missing: map[string]string{},
 		BigContext: map[string]*score.Spend{"2026-W46 acme": {USD: 4, AboveUSD: 1}, "2026-W49 acme": {USD: 10, AboveUSD: 6},
-			"2026-W49 ": {USD: 90, AboveUSD: 90}}, // no project: in no line
+			"2026-W49 ": {USD: 90, AboveUSD: 90}}, // no project: only in the all-teams share
 	}
 }
 
@@ -42,11 +42,11 @@ func section(t *testing.T, text string) string {
 	return s
 }
 
-// buildWith builds a report at at whose last report was at since.
-func buildWith(t *testing.T, b *score.Board, err error, since, at time.Time) *Report {
+// buildWith builds a report at at; compared is the week a saved report of this week already compared ("": none).
+func buildWith(t *testing.T, b *score.Board, err error, compared string, at time.Time) *Report {
 	t.Helper()
 	in := input(nil, nil)
-	in.Board, in.BoardErr, in.Since = b, err, since
+	in.Board, in.BoardErr, in.Compared = b, err, compared
 	r, berr := Build(open(t), in, at)
 	if berr != nil {
 		t.Fatal(berr)
@@ -56,16 +56,16 @@ func buildWith(t *testing.T, b *score.Board, err error, since, at time.Time) *Re
 
 var (
 	wednesday = time.Date(2026, 12, 2, 18, 0, 0, 0, time.Local) // 2026-W49
-	morning   = wednesday.Add(-9 * time.Hour)                   // the last report, the same week
+	compared  = "2026-W48"                                      // the Monday report of W49 compared W48
 )
 
 // B8: one line per team with bus lines this or last ISO week, then a total over every team.
 func TestScoreboardShowsEachActiveTeam(t *testing.T) {
-	s := section(t, buildWith(t, board(), nil, morning, wednesday).Text)
+	s := section(t, buildWith(t, board(), nil, compared, wednesday).Text)
 	want := "## Scoreboard (2026-W49 so far; teams with bus lines this or last week)\n" +
 		"  acme: checked 3 (last wk 5) · DONEs checked 50% · tok/checked 1.0M · ctx>100K 60% · asks 1 · escapes 0\n" +
 		"  bolt: checked 0 (last wk 0) · DONEs checked 0% · tok/checked n/a · ctx>100K n/a · asks 0 · escapes 0\n" +
-		"  all teams: checked 3 (last wk 5) · DONEs checked 33% · tok/checked 1.0M · ctx>100K 60% · asks 1 · escapes 0"
+		"  all teams: checked 3 (last wk 5) · DONEs checked 33% · tok/checked 1.0M · ctx>100K 96% · asks 1 · escapes 0"
 	if s != want {
 		t.Fatalf("scoreboard:\n%s\nwant:\n%s", s, want)
 	}
@@ -78,7 +78,7 @@ func TestScoreboardSaysNAForAMissingSource(t *testing.T) {
 	b.Missing["transcripts"] = "no /h/state/playbook/run"
 	b.TokensNA = "n/a: no record.db at /h/state/record.db"
 	b.Partial = []string{"bus lines outside the bus grammar not read: 2"}
-	s := section(t, buildWith(t, b, nil, morning, wednesday).Text)
+	s := section(t, buildWith(t, b, nil, compared, wednesday).Text)
 	for _, want := range []string{
 		"  acme: checked 3 (last wk 5) · DONEs checked 50% · tok/checked n/a · ctx>100K n/a · asks 1 · escapes n/a\n",
 		"  all teams: checked 3 (last wk 5) · DONEs checked 33% · tok/checked n/a · ctx>100K n/a · asks 1 · escapes n/a",
@@ -93,7 +93,7 @@ func TestScoreboardSaysNAForAMissingSource(t *testing.T) {
 	}
 	b = board()
 	b.Missing["bus"] = "no bus dir /h/bus"
-	if s := section(t, buildWith(t, b, nil, morning, wednesday).Text); !strings.Contains(s, "\n  n/a: no bus dir /h/bus") || strings.Contains(s, "checked 0") {
+	if s := section(t, buildWith(t, b, nil, compared, wednesday).Text); !strings.Contains(s, "\n  n/a: no bus dir /h/bus") || strings.Contains(s, "checked 0") {
 		t.Fatalf("no bus dir must make the board n/a:\n%s", s)
 	}
 }
@@ -106,7 +106,7 @@ func TestScoreboardOverflowNamesTheFullTable(t *testing.T) {
 		b.Rows = append(b.Rows, score.Row{Week: "2026-W49", Project: p, Dones: i, Checked: i, Kinds: map[string]int{"crius": i}})
 		b.Active["2026-W49 "+p] = true
 	}
-	s := section(t, buildWith(t, b, nil, morning, wednesday).Text)
+	s := section(t, buildWith(t, b, nil, compared, wednesday).Text)
 	lines := strings.Split(s, "\n")
 	if len(lines) != 9 || !strings.HasPrefix(lines[1], "  t9: checked 9") || !strings.HasPrefix(lines[6], "  t4: checked 4") ||
 		lines[7] != "  +3 more teams (full table: crius-score)" || !strings.HasPrefix(lines[8], "  all teams: checked 45") {
@@ -116,36 +116,38 @@ func TestScoreboardOverflowNamesTheFullTable(t *testing.T) {
 
 // B8: the first report of an ISO week (Monday 09:00) shows the last full week against the average of the 4 weeks
 // before it (the plan's kill rules compare against that average); a late or skipped 09:00 run still does (review P2);
-// the later reports of the week show this week so far.
+// the later reports of the week show this week so far, but only once a saved report compared last week: a manual
+// report or a failed run before it does not use the comparison up (review P3).
 func TestScoreboardOnTheWeeksFirstReportComparesWithTheFourWeekAverage(t *testing.T) {
 	monday := time.Date(2026, 12, 7, 9, 0, 0, 0, time.Local) // 2026-W50
-	sunday := monday.Add(-15 * time.Hour)
-	s := section(t, buildWith(t, board(), nil, sunday, monday).Text)
+	s := section(t, buildWith(t, board(), nil, "2026-W48", monday).Text)
 	want := "## Scoreboard (last week 2026-W49; in brackets the average of 2026-W45 to 2026-W48)\n" +
 		"  acme: checked 3 (2.0) · DONEs checked 50% (50%) · tok/checked 1.0M (2.0M) · ctx>100K 60% (25%) · asks 1 (0.0) · escapes 0 (0.0)\n" +
 		"  bolt: checked 0 (0.0) · DONEs checked 0% (-) · tok/checked n/a (n/a) · ctx>100K n/a (n/a) · asks 0 (0.0) · escapes 0 (0.0)\n" +
-		"  all teams: checked 3 (3.0) · DONEs checked 33% (46%) · tok/checked 1.0M (2.0M) · ctx>100K 60% (25%) · asks 1 (0.0) · escapes 0 (0.0)"
+		"  all teams: checked 3 (3.0) · DONEs checked 33% (46%) · tok/checked 1.0M (2.0M) · ctx>100K 96% (25%) · asks 1 (0.0) · escapes 0 (0.0)"
 	if s != want {
 		t.Fatalf("scoreboard:\n%s\nwant:\n%s", s, want)
 	}
 	for _, c := range []struct {
-		since, at time.Time
-		title     string
+		compared string
+		at       time.Time
+		title    string
 	}{
-		{monday, monday.Add(9 * time.Hour), "## Scoreboard (2026-W50 so far;"},                                                    // Monday 18:00
-		{sunday, monday.Add(4 * time.Hour), "## Scoreboard (last week 2026-W49;"},                                                 // the 09:00 run late
-		{time.Time{}, monday.Add(9 * time.Hour), "## Scoreboard (last week 2026-W49;"},                                            // no report before
-		{sunday, monday.AddDate(0, 0, 28), "## Scoreboard (last week 2026-W53; in brackets the average of 2026-W49 to 2026-W52)"}, // 2027-01-04
+		{"2026-W49", monday.Add(9 * time.Hour), "## Scoreboard (2026-W50 so far;"},                                                    // Monday 18:00 after the 09:00 report
+		{"2026-W48", monday.Add(9 * time.Hour), "## Scoreboard (last week 2026-W49;"},                                                 // only a manual report before it this week
+		{"", monday.Add(4 * time.Hour), "## Scoreboard (last week 2026-W49;"},                                                         // the 09:00 run late
+		{"", monday.Add(9 * time.Hour), "## Scoreboard (last week 2026-W49;"},                                                         // no report before
+		{"2026-W52", monday.AddDate(0, 0, 28), "## Scoreboard (last week 2026-W53; in brackets the average of 2026-W49 to 2026-W52)"}, // 2027-01-04
 	} {
-		if s := section(t, buildWith(t, board(), nil, c.since, c.at).Text); !strings.HasPrefix(s, c.title) {
-			t.Errorf("last report %s, report %s: want %q in\n%s", c.since, c.at, c.title, s)
+		if s := section(t, buildWith(t, board(), nil, c.compared, c.at).Text); !strings.HasPrefix(s, c.title) {
+			t.Errorf("compared %q, report %s: want %q in\n%s", c.compared, c.at, c.title, s)
 		}
 	}
 }
 
 // B8: a board that could not be read says why and makes the report partial; never a silent gap.
 func TestScoreboardThatFailsMakesTheReportPartial(t *testing.T) {
-	r := buildWith(t, nil, errors.New("bus: permission denied"), morning, wednesday)
+	r := buildWith(t, nil, errors.New("bus: permission denied"), compared, wednesday)
 	if s := section(t, r.Text); s != "## Scoreboard\n  n/a: bus: permission denied" || r.Status != "partial" ||
 		!strings.Contains(r.Text, "! scoreboard not read: bus: permission denied\n") {
 		t.Fatalf("status %s:\n%s", r.Status, r.Text)
@@ -172,5 +174,27 @@ func TestScoreboardKeepsTheReportInSixtyLines(t *testing.T) {
 	}
 	if n := strings.Count(r.Text, "\n"); n > 60 || !strings.Contains(r.Text, "  +3 more teams (full table: crius-score)\n  all teams:") {
 		t.Fatalf("%d lines\n%s", n, r.Text)
+	}
+}
+
+// B8 review P3: with no source of ticket passes at all (runs, tickets, transcripts), checked results and the checked
+// share print n/a, not a count that only looks whole.
+func TestScoreboardWithNoPassSourceSaysNAForChecks(t *testing.T) {
+	b := board()
+	for _, k := range []string{"runs", "tickets", "transcripts"} {
+		b.Missing[k] = "no /h/" + k
+	}
+	s := section(t, buildWith(t, b, nil, compared, wednesday).Text)
+	if !strings.Contains(s, "  acme: checked n/a (last wk n/a) · DONEs checked n/a · tok/checked 1.0M") ||
+		!strings.Contains(s, "  all teams: checked n/a (last wk n/a) · DONEs checked n/a ·") {
+		t.Fatalf("scoreboard:\n%s", s)
+	}
+	s = section(t, buildWith(t, b, nil, "", wednesday).Text)
+	if !strings.Contains(s, "  acme: checked n/a (n/a) · DONEs checked n/a (n/a) · tok/checked") {
+		t.Fatalf("scoreboard:\n%s", s)
+	}
+	delete(b.Missing, "runs") // one pass source read: the counts stand
+	if s := section(t, buildWith(t, b, nil, compared, wednesday).Text); !strings.Contains(s, "  acme: checked 3 (last wk 5) · DONEs checked 50%") {
+		t.Fatalf("scoreboard:\n%s", s)
 	}
 }

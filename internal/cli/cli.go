@@ -839,6 +839,11 @@ func digestCmd(home string, now time.Time, write, printPath bool, stdout, stderr
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return exitError
 	}
+	w.at("compared week")
+	if in.Compared, err = comparedWeek(dir, now); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitError
+	}
 	w.at("scoreboard")
 	in.Board, in.BoardErr = score.ReadBoard(home)
 	w.at("build report")
@@ -1284,4 +1289,35 @@ func decisionsCmd(home string, now time.Time, days int, write bool, stdout, stde
 	}
 	fmt.Fprintln(stdout, "wrote "+path)
 	return 0
+}
+
+// comparedRe is the scoreboard title of a report that compared last week with the 4 weeks before it.
+var comparedRe = regexp.MustCompile(`(?m)^## Scoreboard \(last week (\d{4}-W\d{2});`)
+
+// comparedWeek is the week the newest saved report of now's ISO week compared ("": none), so the comparison shows
+// until a report shows it, however many reports came before it this week (B8 review P3).
+func comparedWeek(dir string, now time.Time) (string, error) {
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	cur := score.Week(now.Format("2006-01-02"))
+	week := ""
+	for _, e := range entries { // sorted by name, so by time
+		day, ok := strings.CutSuffix(e.Name(), ".md")
+		if !ok || len(day) != len("2006-01-02-1504") || score.Week(day[:10]) != cur {
+			continue
+		}
+		b, err := readReport(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return "", err
+		}
+		if m := comparedRe.FindSubmatch(b); m != nil {
+			week = string(m[1])
+		}
+	}
+	return week, nil
 }
