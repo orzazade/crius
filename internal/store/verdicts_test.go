@@ -185,10 +185,11 @@ func TestTheItemWordIsTheFirstWordWithAnIDShape(t *testing.T) {
 	}
 }
 
-// One rule for crius-score and ingest: crius:lead, or a role that is qa or starts qa- (digest/verify.go).
+// One rule for crius-score, ingest and digest/verify.go: crius:lead, or a role that is qa, qa<digits> or starts qa-.
 func TestIndependentIsCriusLeadOrAQARole(t *testing.T) {
 	for sender, want := range map[string]bool{"crius:lead": true, "demo:qa": true, "demo:qa-2": true, "qa": true,
-		"demo:qa2": false, "demo:qaboss": false, "demo:lead": false, "demo:aqa": false, "crius:digest": false} {
+		"demo:qa2": true, "demo:qa12": true, "demo:qa2x": false, "demo:qaboss": false, "demo:lead": false,
+		"demo:aqa": false, "demo:squad": false, "crius:digest": false} {
 		if got := Independent(sender); got != want {
 			t.Errorf("Independent(%q) = %v, want %v", sender, got, want)
 		}
