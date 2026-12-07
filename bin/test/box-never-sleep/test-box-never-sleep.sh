@@ -17,7 +17,7 @@ cat > "$tmp/bin/systemctl" <<'EOF'
 #!/bin/bash
 d=$FAKE_UNITS
 case "$*" in
-"show --all -p Id -p NeedDaemonReload")
+"show * -p Id -p NeedDaemonReload")
   for u in a.service ${FAKE_PENDING:-}; do echo "Id=$u"; case " ${FAKE_PENDING:-} " in *" $u "*) echo NeedDaemonReload=yes ;; *) echo NeedDaemonReload=no ;; esac; echo; done ;;
 "show -p UnitFileState --value "*)
   [ -n "${FAKE_FAIL_SHOW:-}" ] && exit 1
@@ -33,6 +33,7 @@ cat > "$tmp/bin/busctl" <<'EOF'
 case $5 in
 HandleLidSwitch) v=${FAKE_LID-ignore} ;;
 HandleLidSwitchExternalPower) v=${FAKE_LID_AC-ignore} ;;
+HandleLidSwitchDocked) v=${FAKE_LID_DOCK-ignore} ;;
 IdleAction) v=${FAKE_IDLE-ignore} ;;
 *) exit 9 ;;
 esac
@@ -71,13 +72,19 @@ out=$("$tool" undo 2>&1); rc=$?
 # 5: logind is read live; each lid or idle setting that would sleep or power off fails check
 reset; for u in $all; do touch "$tmp/units/$u"; done
 for c in "FAKE_LID=suspend:HandleLidSwitch=suspend" "FAKE_LID_AC=poweroff:HandleLidSwitchExternalPower=poweroff" \
-         "FAKE_IDLE=suspend:IdleAction=suspend" "FAKE_LID=FAIL:HandleLidSwitch: logind not read"; do
+         "FAKE_IDLE=suspend:IdleAction=suspend" "FAKE_LID=FAIL:HandleLidSwitch: logind not read" \
+         "FAKE_LID_DOCK=poweroff:HandleLidSwitchDocked=poweroff"; do
   set_=${c%%:*} want=${c#*:}
   out=$(env "$set_" "$tool" check 2>&1); rc=$?
   [ $rc = 1 ] && [[ $out == *"FAIL $want"* ]] && ok "check fails on $want" || bad "logind $set_ rc=$rc" "$out"
 done
 out=$(FAKE_IDLE=lock "$tool" check 2>&1); rc=$?
 [ $rc = 0 ] && ok "IdleAction=lock is fine" || bad "idle lock rc=$rc" "$out"
+# an unset ExternalPower (busctl: s "") means "as on battery"
+out=$(FAKE_LID_AC="" "$tool" check 2>&1); rc=$?
+[ $rc = 0 ] && ok "empty ExternalPower follows an ignored lid" || bad "empty AC rc=$rc" "$out"
+out=$(FAKE_LID_AC="" FAKE_LID=suspend "$tool" check 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"FAIL HandleLidSwitchExternalPower=suspend"* ]] && ok "empty ExternalPower follows a suspending lid" || bad "empty AC lid suspend rc=$rc" "$out"
 
 # 6: a --runtime mask is gone after a reboot: apply masks it on disk, check does not count it
 reset; for u in $all; do touch "$tmp/units/$u"; done; rm "$tmp/units/sleep.target"; touch "$tmp/units/sleep.target.runtime"
@@ -89,7 +96,7 @@ out=$("$tool" apply 2>&1); rc=$?
 # 7: all masked already: apply records nothing and undo unmasks nothing
 reset; for u in $all; do touch "$tmp/units/$u"; done
 out=$("$tool" apply 2>&1); rc=$?
-[ $rc = 0 ] && [[ $out == *"none (all were masked already)"* ]] || bad "apply all-masked rc=$rc" "$out"
+[ $rc = 0 ] && [[ $out == *"none (all were masked already)"* ]] && ok "all masked already: apply masks nothing" || bad "apply all-masked rc=$rc" "$out"
 out=$("$tool" undo 2>&1); rc=$?
 [ $rc = 0 ] && [ "$(ls "$tmp/units" | wc -l | tr -d ' ')" = 5 ] && ok "all masked already: apply and undo change nothing" || bad "undo all-masked rc=$rc" "$out"
 
@@ -98,6 +105,10 @@ reset
 out=$(FAKE_PENDING="quotes-api.service" "$tool" apply 2>&1); rc=$?
 [ $rc = 3 ] && [[ $out == *"quotes-api.service"* ]] && [ ! -e "$CRIUS_NEVER_SLEEP_REC" ] && [ -z "$(ls "$tmp/units")" ] \
   && ok "pending daemon reload refuses apply" || bad "pending rc=$rc" "$out"
+"$tool" apply >/dev/null 2>&1
+out=$(FAKE_PENDING="quotes-api.service" "$tool" undo 2>&1); rc=$?
+[ $rc = 3 ] && [ -e "$CRIUS_NEVER_SLEEP_REC" ] && [ "$(ls "$tmp/units" | wc -l | tr -d ' ')" = 5 ] \
+  && ok "pending daemon reload refuses undo" || bad "pending undo rc=$rc" "$out"
 
 # 9: mask fails part way: apply fails, and undo still puts back the state before
 reset
