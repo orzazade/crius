@@ -1,6 +1,11 @@
 package wakewatch
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+
+	"github.com/orzazade/crius/internal/testutil"
 	"strings"
 	"testing"
 	"time"
@@ -105,5 +110,137 @@ func TestSigninUnreadCardWaitsForTheSecondFailure(t *testing.T) {
 	SigninAlerts(Deps{Home: home, Now: signinNow, Login: logins(nil), Signin: reads(t, map[string]string{a.Name: "ended.json"}), Spool: spools(t, nil)})
 	if rows := cardRows(t, home, signinNow); len(rows) != 1 {
 		t.Fatalf("the dry run changed the queue: %+v", rows)
+	}
+}
+
+// runCards runs wakewatch once and gives every text it sent.
+func runCards(t *testing.T, home string, now time.Time, by map[string]string) []string {
+	t.Helper()
+	f := &fake{signin: reads(t, by)}
+	if err := Run(f.deps(home, now)); err != nil {
+		t.Fatal(err)
+	}
+	return f.sent
+}
+
+func openCards(rows []ownerqueue.Row) []ownerqueue.Row {
+	var out []ownerqueue.Row
+	for _, r := range rows {
+		if r.State == ownerqueue.Open {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// review of a6b3c4e5, P2-1: the queue decides whether a card is open, not wakewatch.json. A state file that lost the card
+// (a save that failed, a state file that could not be read) must not open a second one.
+func TestSigninCardLostFromStateOpensNoSecond(t *testing.T) {
+	a := withCardAccount(t)
+	home := cardHome(t)
+	soon := map[string]string{a.Name: "ends-soon.json"}
+	runSignin(t, home, signinNow, soon)
+	path := filepath.Join(home, "state", "wakewatch.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st map[string]any
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatal(err)
+	}
+	delete(st, "SigninCards")
+	b, _ = json.Marshal(st)
+	testutil.Write(t, path, string(b))
+	runSignin(t, home, signinNow.Add(5*time.Minute), soon)
+	if rows := openCards(cardRows(t, home, signinNow)); len(rows) != 1 {
+		t.Fatalf("state lost the card: %d open cards: %+v", len(rows), rows)
+	}
+}
+
+// review of a6b3c4e5, P2-2: a queue that was never set up says nothing; a broken one says so once a day, not every 20 min.
+func TestSigninCardQueueFailureIsQuiet(t *testing.T) {
+	a := withCardAccount(t)
+	soon := map[string]string{a.Name: "ends-soon.json"}
+	said := func(sent []string) int {
+		n := 0
+		for _, s := range sent {
+			if strings.Contains(s, "renew card") {
+				n++
+			}
+		}
+		return n
+	}
+	home := setup(t, nil) // no queue
+	n := 0
+	for _, m := range []int{0, 25, 50} {
+		n += said(runCards(t, home, signinNow.Add(time.Duration(m)*time.Minute), soon))
+	}
+	if n != 0 {
+		t.Fatalf("a queue never set up woke Crius %d times", n)
+	}
+	home = cardHome(t)
+	testutil.Write(t, filepath.Join(home, "state", "owner-queue.jsonl"), "not json\n")
+	n = 0
+	for _, m := range []int{0, 25, 50, 120} {
+		n += said(runCards(t, home, signinNow.Add(time.Duration(m)*time.Minute), soon))
+	}
+	if n != 1 {
+		t.Fatalf("a broken queue was said %d times in a day, want 1", n)
+	}
+	if n := said(runCards(t, home, signinNow.Add(24*time.Hour), soon)); n != 1 {
+		t.Fatalf("next day: said %d times, want 1", n)
+	}
+}
+
+// review of a6b3c4e5, P3-3: a failed read (a box off at night) never replaces an open WARN card.
+func TestSigninUnreadKeepsTheOpenWarnCard(t *testing.T) {
+	a := withCardAccount(t)
+	home := cardHome(t)
+	runSignin(t, home, signinNow, map[string]string{a.Name: "ends-soon.json"})
+	down := map[string]string{a.Name: "err:ssh: no route to host"}
+	for _, m := range []int{5, 10, 15} {
+		runSignin(t, home, signinNow.Add(time.Duration(m)*time.Minute), down)
+	}
+	rows := cardRows(t, home, signinNow)
+	if len(rows) != 1 || rows[0].State != ownerqueue.Open || !strings.HasPrefix(rows[0].Title, "Renew the acme-max7 sign-in before") {
+		t.Fatalf("UNREAD changed the WARN card: %+v", rows)
+	}
+}
+
+// A card the owner answered is not opened again while the state lasts.
+func TestSigninOwnerAnsweredCardStaysAnswered(t *testing.T) {
+	a := withCardAccount(t)
+	home := cardHome(t)
+	soon := map[string]string{a.Name: "ends-soon.json"}
+	runSignin(t, home, signinNow, soon)
+	rows := cardRows(t, home, signinNow)
+	if len(rows) != 1 {
+		t.Fatal(rows)
+	}
+	if err := ownerqueue.Answer(home, signinNow, rows[0].ID, "done", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Duration{5 * time.Minute, 24 * time.Hour} {
+		runSignin(t, home, signinNow.Add(at), soon)
+		if rows := cardRows(t, home, signinNow.Add(at)); len(rows) != 1 || rows[0].State != ownerqueue.Answered {
+			t.Fatalf("after %v: the answered card came back: %+v", at, rows)
+		}
+	}
+}
+
+// review of a6b3c4e5, P3-1: the owner may answer a card between wakewatch's read of the queue and its close; that close
+// has nothing left to do and is no failure.
+func TestSigninCardCloseOfAnAnsweredCardIsFine(t *testing.T) {
+	home := cardHome(t)
+	id, err := ownerqueue.Add(home, signinNow, ownerqueue.Row{Title: "Renew the acme-max7 sign-in: it ended", From: cardFrom})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ownerqueue.Answer(home, signinNow, id, "renewed", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeCard(Deps{Home: home, Now: signinNow}, id, "the sign-in is OK again"); err != nil {
+		t.Fatalf("closing a card the owner answered: %v", err)
 	}
 }

@@ -26,6 +26,7 @@ package wakewatch
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -469,58 +470,93 @@ func signinAlerts(d Deps, st *state) (out [][2]string, due []SigninRow, fine []s
 	return out, due, fine
 }
 
-// signCard is the owner-queue row wakewatch opened for an account's sign-in state.
+// signCard is the owner-queue row wakewatch last opened or found for an account's sign-in state.
 type signCard struct{ State, ID string }
 
 // cardFrom is who the sign-in cards are from.
 const cardFrom = "crius:wakewatch"
 
-// signinCards keeps one owner-queue card per account whose sign-in alerts (due), so the owner sees it without Crius:
-// a card per account and state, never a second one while the state lasts (st.SigninCards); a new state closes the old
-// card and opens a new one, and an account OK again (fine) has its card closed. A card the owner answered stays
-// answered. A queue that cannot take the card is said, as queueAsks says it.
+// cardHead opens the title of an account's card for a state: the queue's rows are matched by it, so the queue decides
+// which card is open, never wakewatch.json alone (review of a6b3c4e5, P2-1: a state save that failed opened a second card).
+// UNKNOWN and UNREAD share one card: the end is not known.
+func cardHead(name, state string) string {
+	switch state {
+	case SigninWarn:
+		return "Renew the " + name + " sign-in before "
+	case SigninExpired:
+		return "Renew the " + name + " sign-in: it ended"
+	}
+	return "Check the " + name + " sign-in: its end is not known"
+}
+
+// isCard says row is a sign-in card of account name, in any state.
+func isCard(row ownerqueue.Row, name string) bool {
+	return row.From == cardFrom && (strings.HasPrefix(row.Title, "Renew the "+name+" sign-in") ||
+		strings.HasPrefix(row.Title, "Check the "+name+" sign-in"))
+}
+
+// signinCards keeps one owner-queue card per account whose sign-in alerts (due), so the owner sees it without Crius.
+// The open cards are read from the queue on each run: a card open for the account's state is kept; a new state closes
+// the open card and opens a new one, except UNREAD (a box off at night), which opens a card only when none is open; an
+// account OK again (fine) has its open cards closed. A card the owner answered (st.SigninCards names it) is not opened
+// again while its state lasts. A queue never set up is passed over, as queueAsks does; any other failure is said once a
+// day.
 func signinCards(d Deps, st *state, due []SigninRow, fine []string) [][2]string {
-	var add []SigninRow
-	closeIDs := map[string]string{} // row id -> why it closes
-	for _, r := range due {
-		c, ok := st.SigninCards[r.Name]
-		if ok && c.State == r.State {
-			continue
-		}
-		if ok {
-			closeIDs[c.ID] = "the sign-in is " + r.State + " now: a new card replaces this one"
-		}
-		add = append(add, r)
-	}
-	for _, n := range fine {
-		if c, ok := st.SigninCards[n]; ok {
-			closeIDs[c.ID] = "the sign-in is OK again"
-		}
-	}
-	if len(add) == 0 && len(closeIDs) == 0 {
-		return nil
-	}
-	fail := func(err error) [][2]string {
-		return [][2]string{{"signin-card", "wakewatch could not keep the renew card in the owner queue: " + err.Error()}}
-	}
-	q, err := ownerqueue.List(d.Home, d.Now)
-	if err != nil {
-		return fail(err)
-	}
-	for id, why := range closeIDs {
-		if slices.ContainsFunc(q.Rows, func(r ownerqueue.Row) bool { return r.ID == id && r.State == ownerqueue.Open }) {
-			if err := ownerqueue.Answer(d.Home, d.Now, id, why, cardFrom); err != nil {
-				return fail(err)
-			}
-		}
-	}
-	for _, n := range fine {
-		delete(st.SigninCards, n)
-	}
 	if st.SigninCards == nil {
 		st.SigninCards = map[string]signCard{}
 	}
-	for _, r := range add {
+	fail := func(err error) [][2]string {
+		day := d.Now.Format("2006-01-02")
+		if st.Signin["signin-card:failed"] == day {
+			return nil
+		}
+		st.Signin["signin-card:failed"] = day
+		return [][2]string{{"signin-card:failed", "wakewatch could not keep the renew card in the owner queue: " + err.Error()}}
+	}
+	q, err := ownerqueue.List(d.Home, d.Now)
+	if errors.Is(err, ownerqueue.ErrNotSetUp) {
+		return nil
+	}
+	if err != nil {
+		return fail(err)
+	}
+	open := func(name string) []ownerqueue.Row {
+		var out []ownerqueue.Row
+		for _, r := range q.Rows {
+			if r.State == ownerqueue.Open && isCard(r, name) {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	for _, n := range fine {
+		for _, c := range open(n) {
+			if err := closeCard(d, c.ID, "the sign-in is OK again"); err != nil {
+				return fail(err)
+			}
+		}
+		delete(st.SigninCards, n)
+	}
+	for _, r := range due {
+		cards := open(r.Name)
+		if r.State == SigninUnread && len(cards) > 0 {
+			continue
+		}
+		head := cardHead(r.Name, r.State)
+		kept := false
+		for _, c := range cards {
+			if strings.HasPrefix(c.Title, head) {
+				kept = true
+				st.SigninCards[r.Name] = signCard{r.State, c.ID}
+				continue
+			}
+			if err := closeCard(d, c.ID, "the sign-in is "+r.State+" now: a new card replaces this one"); err != nil {
+				return fail(err)
+			}
+		}
+		if c, ok := st.SigninCards[r.Name]; kept || ok && cardHead(r.Name, c.State) == head {
+			continue // open, or answered by the owner while this state lasts
+		}
 		id, err := ownerqueue.Add(d.Home, d.Now, r.card(d.Now.Location()))
 		if err != nil {
 			return fail(err)
@@ -530,19 +566,31 @@ func signinCards(d Deps, st *state, due []SigninRow, fine []string) [][2]string 
 	return nil
 }
 
+// closeCard answers card id for wakewatch. A card no longer open when Answer runs (the owner answered it after the
+// queue was read: List and Answer are two locks) is closed already, so that is no failure.
+func closeCard(d Deps, id, why string) error {
+	err := ownerqueue.Answer(d.Home, d.Now, id, why, cardFrom)
+	if err == nil {
+		return nil
+	}
+	q, lerr := ownerqueue.List(d.Home, d.Now)
+	if lerr == nil && slices.ContainsFunc(q.Rows, func(r ownerqueue.Row) bool { return r.ID == id && r.State != ownerqueue.Open }) {
+		return nil
+	}
+	return err
+}
+
 // card is the owner-queue row of a sign-in that is not OK: what to run, and which sessions stop.
 func (r SigninRow) card(loc *time.Location) ownerqueue.Row {
-	c := ownerqueue.Row{From: cardFrom, Do: r.Renew()}
+	c := ownerqueue.Row{From: cardFrom, Do: r.Renew(), Title: cardHead(r.Name, r.State)}
 	switch r.State {
 	case SigninWarn:
 		end := r.End.In(loc).Format("2006-01-02 15:04")
-		c.Title = "Renew the " + r.Name + " sign-in before " + end
+		c.Title += end
 		c.Why = "every session on " + r.where() + " stops at " + end + " (" + r.Why + ")"
 	case SigninExpired:
-		c.Title = "Renew the " + r.Name + " sign-in: it ended"
 		c.Why = "every session on " + r.where() + " has stopped: " + r.Why
 	default: // UNKNOWN, UNREAD: the end is not known, so the first step is a look
-		c.Title = "Check the " + r.Name + " sign-in: its end is not known"
 		c.Do = r.Shell("status", false)
 		c.Why = "if it ended, every session on " + r.where() + " stops: " + r.Why
 	}
