@@ -295,3 +295,19 @@ func TestAWithdrawnAcceptanceDoesNotCloseAnOpenMilestone(t *testing.T) {
 		t.Fatalf("got %v, %d not counted; want %v, 1", got, notCounted, want)
 	}
 }
+
+// One independence rule (store.IsQARole): a team's separate QA agents qa1, qa2 check a milestone too; qaboss does not.
+func TestVerifiedCountsAQADigitsRole(t *testing.T) {
+	db := open(t)
+	at := time.Date(2026, 12, 7, 10, 0, 0, 0, time.Local)
+	verified(t, db, at, "crius:qa2", "crius:build", "abc1234 · walked")
+	verified(t, db, at, "crius:qaboss", "crius:build", "def5678 · not a QA role")
+	g := &Goal{Milestones: []Milestone{{State: Done, Text: "a", Refs: "abc1234"}, {State: Done, Text: "b", Refs: "def5678"}}}
+	checked, _, _, err := Verified(db, "crius:build", g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checked[0] == 0 || checked[1] != 0 {
+		t.Fatalf("want qa2's check counted and qaboss's not: checked %v", checked)
+	}
+}

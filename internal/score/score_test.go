@@ -565,16 +565,17 @@ func TestATicketReportCommandsPassCounts(t *testing.T) {
 	}
 }
 
-// One independence rule with ingest (store.Independent): a role that is qa or starts qa- is team QA; qa2 or qaboss is
-// not (decision 5 of the B4 review).
-func TestTeamQAIsARoleQAOrQADash(t *testing.T) {
+// One independence rule with ingest (store.Independent): a role that is qa, qa<digits> (separate QA agents on one
+// team: qa1, qa2) or starts qa- is team QA; qaboss or squad is not.
+func TestTeamQAIsARoleQAOrQADigitsOrQADash(t *testing.T) {
 	r := bus(t, map[string]string{"acme": `
 2026-11-30T10:00 DONE acme:builder -> acme:lead — login fix 4e5f6a7b
 2026-11-30T10:10 VERIFIED acme:qa-2 -> acme:lead — 4e5f6a7b · walked
 2026-11-30T10:20 VERIFIED acme:qa2 -> acme:lead — 4e5f6a7b · walked
 2026-11-30T10:30 VERIFIED acme:qaboss -> acme:lead — 4e5f6a7b · walked
+2026-11-30T10:40 VERIFIED acme:squad -> acme:lead — 4e5f6a7b · walked
 `})
-	if k := kinds(r); k["team-qa"] != 1 || r.Self != 2 {
-		t.Fatalf("want qa-2 counted, qa2 and qaboss self checks: checks %v, self %d", r.Checks, r.Self)
+	if k := kinds(r); k["team-qa"] != 2 || r.Self != 2 {
+		t.Fatalf("want qa-2 and qa2 counted, qaboss and squad self checks: checks %v, self %d", r.Checks, r.Self)
 	}
 }

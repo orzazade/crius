@@ -102,8 +102,8 @@ Details: [docs/MEMORY-AND-MEASUREMENT.md](MEMORY-AND-MEASUREMENT.md) §7b, `~/.c
    A check counts only as one bus line per milestone:
    `VERIFIED crius:lead -> <project:role> — <ref> · <evidence>`, where `<ref>` is a sha, the milestone's own ref
    (e.g. F-126) or its exact text. The lead's QA may post these too. Prose like "checked PASS" does not count.
-   A check counts only when it is independent: a Crius VERIFIED, a team QA VERIFIED (sent by the role `qa` or one
-   starting `qa-`; `qa2` is not one), a full ticket-check pass or a batch gate pass with 0 failures (`crius-score` counts these). A pass counts only
+   A check counts only when it is independent: a Crius VERIFIED, a team QA VERIFIED (sent by the role `qa`, `qa<digits>` such as
+   `qa2`, or one starting `qa-`; `qaboss` is not one), a full ticket-check pass or a batch gate pass with 0 failures (`crius-score` counts these). A pass counts only
    from tool output: ticket-check run logs in `runs/` (the name holds `ticketcheck` or `ticket-check`),
    `ticket-check*.txt` files under `state/tickets/`, the output of a Bash ticket-check or ticket-report call in a
    session transcript, and bus lines other than DONE; never from a DONE, its `bus/notes/` file or a handover note. A

@@ -60,8 +60,8 @@ type Tally struct {
 }
 
 // Independent is the one rule for an independent check (RULES §3.4), for crius-score and for item verdicts alike: the
-// sender is crius:lead, or its role is qa or starts with qa- (as digest/verify.go reads a lead's checks). A bare role
-// is its own role. Independence is by role name: a bus line carries no session.
+// sender is crius:lead, or its role is qa, qa<digits> (separate QA agents on one team: qa1, qa2) or starts with qa-.
+// A bare role is its own role. Independence is by role name: a bus line carries no session.
 func Independent(sender string) bool {
 	if sender == "crius:lead" {
 		return true
@@ -70,7 +70,24 @@ func Independent(sender string) bool {
 	if _, r, ok := strings.Cut(sender, ":"); ok {
 		role = r
 	}
-	return role == "qa" || strings.HasPrefix(role, "qa-")
+	return IsQARole(role)
+}
+
+// IsQARole: qa, qa<digits> or qa-<anything>; not qaboss or squad.
+func IsQARole(role string) bool {
+	if role == "qa" || strings.HasPrefix(role, "qa-") {
+		return true
+	}
+	digits := strings.TrimPrefix(role, "qa")
+	if digits == role || digits == "" {
+		return false
+	}
+	for _, c := range digits {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 var wordTrim = "()[]{}.,;:'\"`"

@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/orzazade/crius/internal/store"
 )
 
 var (
@@ -33,15 +35,15 @@ func isSha(w string) bool { return shaRe.MatchString(w) && letterRe.MatchString(
 // Verified gives, per milestone, the id of the first VERIFIED line that checked it, 0 for none, and how many VERIFIED
 // lines to the lead count for no milestone (RULES 3.4). For a milestone not marked done it is the last such line,
 // and 0 when a later line withdraws it (see withdrawnAfter). A VERIFIED line is to the lead and from Crius (crius:lead) or
-// the lead's own project's QA (role qa or qa-*); it counts when it matches exactly one done milestone, so a check that
+// the lead's own project's QA (store.IsQARole: qa, qa<digits>, qa-*); it counts when it matches exactly one done milestone, so a check that
 // does not land is seen. The sender is trusted as written on the line. When the Done line counts rows (Goal.Rows), a
 // line "row <id> · <evidence>", the id one token with a letter and a digit, counts for that row, and rows gives the
 // distinct ids in any case; any other ref is no row (RULES 3.1, Crius 10-17 05:34: four review rounds found guesses at rows). The line is
 // then matched to a milestone by its id.
 func Verified(db *sql.DB, lead string, g *Goal) (checked []int64, rows, notCounted int, err error) {
 	project, _, _ := strings.Cut(lead, ":")
-	q, err := db.Query("select id, coalesce(refs, ''), text from event where kind = 'verified' and"+
-		" ((project = 'crius' and actor = 'lead') or (project = ? and (actor = 'qa' or actor like 'qa-%'))) order by id",
+	q, err := db.Query("select id, coalesce(refs, ''), text, project, actor from event where kind = 'verified' and"+
+		" ((project = 'crius' and actor = 'lead') or (project = ? and actor like 'qa%')) order by id",
 		project)
 	if err != nil {
 		return nil, 0, 0, err
@@ -51,9 +53,12 @@ func Verified(db *sql.DB, lead string, g *Goal) (checked []int64, rows, notCount
 	out, seen := make([]int64, len(g.Milestones)), map[string]bool{}
 	for q.Next() {
 		var id int64
-		var refs, text string
-		if err := q.Scan(&id, &refs, &text); err != nil {
+		var refs, text, proj, actor string
+		if err := q.Scan(&id, &refs, &text, &proj, &actor); err != nil {
 			return nil, 0, 0, err
+		}
+		if !(proj == "crius" && actor == "lead") && !store.IsQARole(actor) { // qa, qa<digits>, qa-*; not qaboss
+			continue
 		}
 		var r map[string][]string
 		if refs != "" {
