@@ -7,19 +7,26 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/orzazade/crius/internal/guard"
+	"github.com/orzazade/crius/internal/ownerqueue"
 	"github.com/orzazade/crius/internal/testutil"
 )
 
-func bashCall(t *testing.T, session, command string) string {
+func bashIn(t *testing.T, mode, session, cwd, command string) string {
 	t.Helper()
-	b, err := json.Marshal(map[string]any{"session_id": session, "hook_event_name": "PreToolUse", "cwd": "/w/repo",
-		"tool_name": "Bash", "tool_input": map[string]string{"command": command}})
+	b, err := json.Marshal(map[string]any{"session_id": session, "hook_event_name": "PreToolUse", "cwd": cwd,
+		"permission_mode": mode, "tool_name": "Bash", "tool_input": map[string]string{"command": command}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// bashCall is a Bash call from a T3 thread (bypassPermissions).
+func bashCall(t *testing.T, session, command string) string {
+	return bashIn(t, "bypassPermissions", session, "/w/repo", command)
 }
 
 // guardWorld is a hook world whose personal settings ask before `git branch -D *` and before a prod command, with the
@@ -52,22 +59,53 @@ func deniedFor(t *testing.T, out string) string {
 	return v.H.Reason
 }
 
-// G1 red tests: a guarded command is refused without an allow, and the refusal posts one card to crius:lead.
-func TestGuardRefusesADestructiveCommandAndAsksTheOwnerOnce(t *testing.T) {
-	w := guardWorld(t)
-	reason := deniedFor(t, hookOut(t, w.env(), bashCall(t, "sess-1", "git -C /w/repo branch -D old")))
-	id := guard.ID("sess-1", "git -C /w/repo branch -D old")
-	if !strings.Contains(reason, "[guard "+id+"]") || !strings.Contains(reason, "git branch -D *") {
-		t.Fatalf("reason does not name the card and the rule: %q", reason)
-	}
-	hookOut(t, w.env(), bashCall(t, "sess-1", "git -C /w/repo branch -D old")) // the session tries again
+// cards are the guard card ids on crius.log, oldest first.
+func cards(t *testing.T, w world) []string {
+	t.Helper()
 	bus, err := os.ReadFile(filepath.Join(w.crius, "bus", "crius.log"))
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(bus), "NEED-OWNER crius:guard -> crius:lead"); n != 1 ||
-		!strings.Contains(string(bus), "[guard "+id+"] Allow once on "+guard.Host()) || !strings.Contains(string(bus), "options: Allow once | Refuse") {
-		t.Fatalf("want one guard card on crius.log, got %d:\n%s", n, bus)
+	var ids []string
+	for _, l := range strings.Split(string(bus), "\n") {
+		if id, ok := guard.Tag(l); ok && strings.Contains(l, "NEED-OWNER crius:guard -> crius:lead") {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func answer(t *testing.T, w world, id, text string) {
+	t.Helper()
+	st := guard.Store{Dir: filepath.Join(w.crius, "state", "guard")}
+	if _, err := st.Answer(id, text, guard.Host(), guard.AllowFor, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// G1 red tests: a guarded command is refused without an allow, and the refusal posts one card to crius:lead, which
+// the owner inbox reads as a row with the two options.
+func TestGuardRefusesADestructiveCommandAndAsksTheOwnerOnce(t *testing.T) {
+	w := guardWorld(t)
+	if err := ownerqueue.Init(w.crius, time.Now().Add(-time.Hour).Format("2006-01-02T15:04")); err != nil {
+		t.Fatal(err)
+	}
+	reason := deniedFor(t, hookOut(t, w.env(), bashCall(t, "sess-1", "git -C /w/repo branch -D old")))
+	hookOut(t, w.env(), bashCall(t, "sess-1", "git -C /w/repo branch -D old")) // the session tries again
+	ids := cards(t, w)
+	if len(ids) != 1 || !strings.Contains(reason, "[guard "+ids[0]+"]") || !strings.Contains(reason, "git branch -D *") {
+		t.Fatalf("want one card named in the reason, got %v; reason %q", ids, reason)
+	}
+	q, err := ownerqueue.List(w.crius, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := q.OpenRows()
+	if len(open) != 1 || strings.Join(open[0].Options, "|") != "Allow once|Refuse" {
+		t.Fatalf("want one inbox row with Allow once | Refuse, got %+v", open)
 	}
 }
 
@@ -77,10 +115,7 @@ func TestGuardAllowPassesExactlyOnce(t *testing.T) {
 	w := guardWorld(t)
 	cmd := "git branch -D old"
 	deniedFor(t, hookOut(t, w.env(), bashCall(t, "sess-1", cmd)))
-	st := guard.Store{Dir: filepath.Join(w.crius, "state", "guard")}
-	if _, err := st.Allow(guard.ID("sess-1", cmd), guard.Host(), guard.AllowFor, time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	answer(t, w, cards(t, w)[0], "Allow once")
 	if r := deniedFor(t, hookOut(t, w.env(), bashCall(t, "sess-2", cmd))); r == "" {
 		t.Fatal("another session used the allow")
 	}
@@ -95,13 +130,65 @@ func TestGuardAllowPassesExactlyOnce(t *testing.T) {
 	}
 }
 
+// Review P1-1: after the owner answered (allowed and used, or refused), the same command refused again posts a new
+// card, so the owner can be asked again the same day.
+func TestGuardAsksAgainAfterAnAnswer(t *testing.T) {
+	for _, ans := range []string{"Allow once", "Refuse"} {
+		w := guardWorld(t)
+		cmd := "git branch -D old"
+		deniedFor(t, hookOut(t, w.env(), bashCall(t, "sess-1", cmd)))
+		answer(t, w, cards(t, w)[0], ans)
+		hookOut(t, w.env(), bashCall(t, "sess-1", cmd)) // allowed: passes once; refused: refused
+		r := deniedFor(t, hookOut(t, w.env(), bashCall(t, "sess-1", cmd)))
+		ids := cards(t, w)
+		if r == "" || len(ids) != 2 || ids[0] == ids[1] || !strings.Contains(r, ids[1]) {
+			t.Fatalf("after %q: want a second, new card named in the refusal; cards %v, reason %q", ans, ids, r)
+		}
+	}
+}
+
+// Review P1-2: a long folder, host and command still give a card within the bus limit.
+func TestGuardCardFitsTheBusWithALongFolder(t *testing.T) {
+	w := guardWorld(t)
+	cmd := "git branch -D " + strings.Repeat("feature-81364-upgrade-svc-quote-to-net10-", 6)
+	in := bashIn(t, "bypassPermissions", "sess-1", "/w/feature-81364-upgrade-svc-quote-to-net10-and-more-words-here", cmd)
+	deniedFor(t, hookOut(t, w.env(), in))
+	bus, _ := os.ReadFile(filepath.Join(w.crius, "bus", "crius.log"))
+	if len(cards(t, w)) != 1 {
+		t.Fatalf("no card posted for a long folder; log %s", logText(t, w))
+	}
+	_, text, _ := strings.Cut(strings.TrimSpace(string(bus)), "— ")
+	if n := utf8.RuneCountInString(text); n > 300 {
+		t.Fatalf("card text is %d chars", n)
+	}
+}
+
+// A card that could not be posted (no bus folder) leaves no ask behind: the next refusal posts it.
+func TestGuardPostFailureAsksAgain(t *testing.T) {
+	w := guardWorld(t)
+	if err := os.Remove(filepath.Join(w.crius, "bus")); err != nil {
+		t.Fatal(err)
+	}
+	r := deniedFor(t, hookOut(t, w.env(), bashCall(t, "sess-1", "git branch -D old")))
+	if !strings.Contains(r, "no card could be posted") {
+		t.Fatalf("reason does not say the card failed: %q", r)
+	}
+	if err := os.MkdirAll(filepath.Join(w.crius, "bus"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	deniedFor(t, hookOut(t, w.env(), bashCall(t, "sess-1", "git branch -D old")))
+	if n := len(cards(t, w)); n != 1 {
+		t.Fatalf("after the bus came back, want 1 card, got %d", n)
+	}
+}
+
 // An expired allow does not let the command through.
 func TestGuardExpiredAllowRefused(t *testing.T) {
 	w := guardWorld(t)
 	cmd := "git branch -D old"
 	deniedFor(t, hookOut(t, w.env(), bashCall(t, "sess-1", cmd)))
 	st := guard.Store{Dir: filepath.Join(w.crius, "state", "guard")}
-	if _, err := st.Allow(guard.ID("sess-1", cmd), guard.Host(), guard.AllowFor, time.Now().Add(-guard.AllowFor-time.Minute)); err != nil {
+	if _, err := st.Answer(cards(t, w)[0], "Allow once", guard.Host(), guard.AllowFor, time.Now().Add(-guard.AllowFor-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if r := deniedFor(t, hookOut(t, w.env(), bashCall(t, "sess-1", cmd))); r == "" {
@@ -109,12 +196,18 @@ func TestGuardExpiredAllowRefused(t *testing.T) {
 	}
 }
 
-// Off by default, prod entries are not this guard's, and harmless commands pass.
-func TestGuardLetsThroughWhenOffProdOrHarmless(t *testing.T) {
+// Off by default, prod entries are not this guard's, harmless commands pass, and a terminal session (not
+// bypassPermissions) keeps Claude Code's own ask prompt.
+func TestGuardLetsThroughWhenOffProdHarmlessOrTerminal(t *testing.T) {
 	w := guardWorld(t)
 	for _, c := range []string{"git branch -d old", "kubectl get pods -n prod", "git status"} {
 		if r := deniedFor(t, hookOut(t, w.env(), bashCall(t, "sess-1", c))); r != "" {
 			t.Fatalf("%q refused: %q", c, r)
+		}
+	}
+	for _, mode := range []string{"default", "acceptEdits", "auto", ""} {
+		if r := deniedFor(t, hookOut(t, w.env(), bashIn(t, mode, "sess-1", "/w/repo", "git branch -D old"))); r != "" {
+			t.Fatalf("mode %q refused: %q", mode, r)
 		}
 	}
 	if err := os.Remove(filepath.Join(w.crius, "state", "guard.on")); err != nil {

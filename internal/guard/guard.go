@@ -1,11 +1,11 @@
-// Package guard refuses destructive shell commands in Claude sessions until the owner allows that exact command once
-// (owner, 2026-12-07: "Refuse + ask you"). In T3 threads, which all run in full-access mode, the permissions.ask rules
-// of settings.json never fire (ARCHITECTURE.md §8, W1), so the "ask me first" list must be enforced by a hook.
+// Package guard refuses destructive shell commands in T3 sessions until the owner allows that exact command once
+// (owner, 2026-12-07: "Refuse + ask you"). A repo whose .claude/settings.json has its own permissions block loses every
+// permissions.ask rule in T3 threads (ARCHITECTURE.md §8, W1), so the "ask me first" list is also enforced by a hook.
 //
 // The rules are the Bash entries of permissions.ask in the settings files, minus the production ones (Crius refuses
-// those always, with its own hook). A refused command leaves an Ask (command, machine, session, folder) that the hook
-// posts to the owner inbox; the owner's "Allow once" writes an allow bound to the hash of that session and exact
-// command, which expires after a short time and is used up by the first call that matches it.
+// those always, with its own hook). A refused command leaves an Ask (command, machine, session, T3 thread, folder) that
+// the hook posts to the owner inbox; the owner's "Allow once" writes an allow bound to the hash of that session and
+// exact command, which expires after a short time and is used up by the first call that matches it.
 package guard
 
 import (
@@ -91,11 +91,13 @@ func glob(p string) *regexp.Regexp {
 	return regexp.MustCompile(`(?s)^` + strings.ReplaceAll(regexp.QuoteMeta(p), `\*`, `.*`) + `$`)
 }
 
+var shells = []string{"bash", "sh", "zsh", "dash"}
+
 // Match reports the first rule that one of the command's simple commands matches. Each simple command is read with
-// the bash parser (lists, pipes, subshells, command substitutions, bash -c '...'), with leading assignments and the
-// wrappers sudo, env, command, nohup, time and exec dropped, and git's own options before its subcommand (-C dir,
-// -c key=value) dropped, then matched as its words joined by one space. A command the parser cannot read is matched
-// on its raw text.
+// the bash parser (lists, pipes, subshells, command substitutions), and the scripts it hands to a shell are read too
+// (bash -c / -lc '...', a here-doc fed to bash, eval). Leading assignments, wrappers (sudo, env, timeout, xargs, ...)
+// and git's own options before its subcommand are dropped; the rest is matched as its words joined by one space. A
+// command the parser cannot read is matched on its raw text.
 func Match(rules []Rule, command string) (Rule, bool, error) {
 	res := make([]*regexp.Regexp, len(rules))
 	for i, r := range rules {
@@ -103,7 +105,6 @@ func Match(rules []Rule, command string) (Rule, bool, error) {
 	}
 	var hit Rule
 	found := false
-	var visit func(cmd string, depth int)
 	try := func(words []string) {
 		line := strings.Join(words, " ")
 		for i, re := range res {
@@ -112,31 +113,69 @@ func Match(rules []Rule, command string) (Rule, bool, error) {
 			}
 		}
 	}
+	var visit func(cmd string, depth int)
 	visit = func(cmd string, depth int) {
+		if depth > 3 || found {
+			return
+		}
 		f, err := syntax.NewParser().Parse(strings.NewReader(cmd), "")
 		if err != nil {
 			try([]string{strings.TrimSpace(cmd)})
 			return
 		}
 		syntax.Walk(f, func(n syntax.Node) bool {
-			c, ok := n.(*syntax.CallExpr)
-			if !ok || found {
-				return !found
+			if found {
+				return false
 			}
-			words := make([]string, 0, len(c.Args))
-			for _, w := range c.Args {
-				words = append(words, wordText(w))
+			switch n := n.(type) {
+			case *syntax.Stmt:
+				// a here-doc fed to a shell is a script: bash <<'EOF' ... EOF
+				if c, ok := n.Cmd.(*syntax.CallExpr); ok && len(c.Args) > 0 && slices.Contains(shells, filepath.Base(wordText(c.Args[0]))) {
+					for _, r := range n.Redirs {
+						if r.Hdoc != nil {
+							visit(wordText(r.Hdoc), depth+1)
+						}
+					}
+				}
+			case *syntax.CallExpr:
+				words := make([]string, 0, len(n.Args))
+				for _, w := range n.Args {
+					words = append(words, wordText(w))
+				}
+				words = normalize(words)
+				if len(words) == 0 {
+					return true
+				}
+				switch name := filepath.Base(words[0]); {
+				case slices.Contains(shells, name):
+					if s, ok := shellScript(words); ok {
+						visit(s, depth+1)
+					}
+				case name == "eval":
+					visit(strings.Join(words[1:], " "), depth+1)
+				}
+				try(words)
 			}
-			words = normalize(words)
-			if len(words) >= 3 && slices.Contains([]string{"bash", "sh", "zsh"}, filepath.Base(words[0])) && words[1] == "-c" && depth < 3 {
-				visit(words[2], depth+1)
-			}
-			try(words)
 			return true
 		})
 	}
 	visit(command, 0)
 	return hit, found, nil
+}
+
+// shellScript is the script of `sh [options] -c script` (any option word holding c, such as -lc or -ec).
+func shellScript(words []string) (string, bool) {
+	hasC := false
+	i := 1
+	for ; i < len(words) && strings.HasPrefix(words[i], "-") && !strings.HasPrefix(words[i], "--"); i++ {
+		if strings.Contains(words[i], "c") {
+			hasC = true
+		}
+	}
+	if hasC && i < len(words) {
+		return words[i], true
+	}
+	return "", false
 }
 
 // wordText is a word's value when it is literal text (plain, single- or double-quoted), else its source text.
@@ -171,25 +210,42 @@ func printNode(n syntax.Node) string {
 	return b.String()
 }
 
-var wrappers = map[string]bool{"sudo": true, "env": true, "command": true, "nohup": true, "time": true, "exec": true}
+// wrappers run the command after their own options; the value lists the options that take the next word as a value.
+var wrappers = map[string][]string{
+	"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T"}, "env": {"-u", "-C", "-S"}, "command": nil,
+	"nohup": nil, "time": nil, "exec": {"-a"}, "nice": {"-n"}, "timeout": {"-s", "-k", "--signal", "--kill-after"},
+	"xargs":  {"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "--arg-file", "--delimiter", "--max-args", "--max-procs"},
+	"stdbuf": {"-i", "-o", "-e"}, "ionice": {"-c", "-n", "-p"},
+}
+
+var gitValueOptions = []string{"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
 
 func normalize(w []string) []string {
 	for len(w) > 0 {
-		switch {
-		case wrappers[filepath.Base(w[0])]:
-			w = w[1:]
-			for len(w) > 0 && (strings.HasPrefix(w[0], "-") || strings.Contains(w[0], "=") && !strings.HasPrefix(w[0], "=")) {
-				w = w[1:] // the wrapper's own options and env's VAR=value words
-			}
-			continue
+		vals, ok := wrappers[filepath.Base(w[0])]
+		if !ok {
+			break
 		}
-		break
+		name := filepath.Base(w[0])
+		w = w[1:]
+		for len(w) > 0 && (strings.HasPrefix(w[0], "-") || name == "env" && strings.Contains(w[0], "=")) {
+			if slices.Contains(vals, w[0]) && len(w) > 1 {
+				w = w[1:]
+			}
+			w = w[1:]
+		}
+		if name == "timeout" && len(w) > 0 {
+			w = w[1:] // the duration
+		}
+		if name == "xargs" && len(w) > 0 {
+			w = append(slices.Clip(w), "{xargs}") // the words xargs adds at run time
+		}
 	}
 	if len(w) > 0 && filepath.Base(w[0]) == "git" {
 		out := []string{"git"}
 		i := 1
 		for i < len(w) && strings.HasPrefix(w[i], "-") {
-			if (w[i] == "-C" || w[i] == "-c") && i+1 < len(w) {
+			if slices.Contains(gitValueOptions, w[i]) && i+1 < len(w) {
 				i += 2
 				continue
 			}
@@ -200,15 +256,18 @@ func normalize(w []string) []string {
 	return w
 }
 
-// Ask is one refused command waiting for the owner.
+// Ask is one refused command waiting for the owner. ID is new for every card, so the inbox never takes a second
+// card for the same command as a repeat of an earlier answer; the allow is found by the session and command instead.
 type Ask struct {
-	ID      string    `json:"id"`
-	Session string    `json:"session"`
-	Command string    `json:"command"`
-	Host    string    `json:"host"`
-	Cwd     string    `json:"cwd"`
-	Rule    string    `json:"rule"`
-	Created time.Time `json:"created"`
+	ID       string    `json:"id"`
+	Session  string    `json:"session"`
+	Thread   string    `json:"thread,omitempty"` // the T3 thread that asked, told when the owner answers
+	Command  string    `json:"command"`
+	Host     string    `json:"host"`
+	Cwd      string    `json:"cwd"`
+	Rule     string    `json:"rule"`
+	Created  time.Time `json:"created"`
+	Answered string    `json:"answered,omitempty"` // the owner's answer; a closed ask lets the next refusal ask again
 }
 
 type allow struct {
@@ -221,7 +280,7 @@ type allow struct {
 type Store struct{ Dir string }
 
 const (
-	AskAgainAfter = 24 * time.Hour   // how long one refused command asks only once
+	AskAgainAfter = 24 * time.Hour   // an unanswered ask older than this is posted again
 	AllowFor      = 15 * time.Minute // how long the owner's yes stays usable
 	AllowAnswer   = "Allow once"     // the card option that writes the allow (crius-queue answer)
 )
@@ -241,8 +300,8 @@ func key(session, command string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// ID is the ask id for a session and an exact command.
-func ID(session, command string) string { return "g" + key(session, command)[:16] }
+// slot names the files of one session and command.
+func slot(session, command string) string { return "k" + key(session, command)[:16] }
 
 var tagRe = regexp.MustCompile(`\[guard (g[0-9a-f]{16})\]`)
 
@@ -265,50 +324,85 @@ func writeJSON(path string, v any) error {
 	}
 	tmp := path + ".tmp" + strconv.Itoa(os.Getpid())
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
-// Ask records a refused command and reports whether it is new (then the caller posts it to the owner). The same
-// session and command ask again only after AskAgainAfter.
+func (s Store) askPath(session, command string) string {
+	return filepath.Join(s.Dir, "asks", slot(session, command)+".json")
+}
+
+// Ask records a refused command and reports whether it is new (then the caller posts it to the owner, and Drops it
+// when the post fails). While an ask for the same session and command is open (not answered, younger than
+// AskAgainAfter), the same ask is returned and nothing is posted again.
 func (s Store) Ask(a Ask, now time.Time) (Ask, bool, error) {
-	a.ID = ID(a.Session, a.Command)
-	p := filepath.Join(s.Dir, "asks", a.ID+".json")
+	p := s.askPath(a.Session, a.Command)
 	if raw, err := os.ReadFile(p); err == nil {
 		var old Ask
-		if json.Unmarshal(raw, &old) == nil && now.Sub(old.Created) < AskAgainAfter {
+		if json.Unmarshal(raw, &old) == nil && old.Answered == "" && now.Sub(old.Created) < AskAgainAfter {
 			return old, false, nil
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return a, false, err
 	}
 	a.Created = now
+	h := sha256.Sum256([]byte(key(a.Session, a.Command) + now.Format(time.RFC3339Nano)))
+	a.ID = "g" + hex.EncodeToString(h[:])[:16]
 	return a, true, writeJSON(p, a)
 }
 
-// Allow writes a one-time allow for ask id, valid for ttl. It must run on the machine the ask came from (host): the
-// hook reads allows only from its own machine.
-func (s Store) Allow(id, host string, ttl time.Duration, now time.Time) (Ask, error) {
-	var a Ask
-	raw, err := os.ReadFile(filepath.Join(s.Dir, "asks", id+".json"))
+// Drop removes an ask whose card could not be posted, so the next refusal tries again.
+func (s Store) Drop(a Ask) error { return os.Remove(s.askPath(a.Session, a.Command)) }
+
+// find is the ask with card id.
+func (s Store) find(id string) (Ask, string, error) {
+	files, err := filepath.Glob(filepath.Join(s.Dir, "asks", "k*.json"))
 	if err != nil {
-		return a, fmt.Errorf("no guard ask %s on this machine: %w", id, err)
+		return Ask{}, "", err
 	}
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return a, fmt.Errorf("guard ask %s: %w", id, err)
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			return Ask{}, "", err
+		}
+		var a Ask
+		if json.Unmarshal(raw, &a) == nil && a.ID == id {
+			return a, f, nil
+		}
+	}
+	return Ask{}, "", fmt.Errorf("no guard ask %s on this machine", id)
+}
+
+// Answer closes ask id with the owner's answer; for AllowAnswer it also writes a one-time allow valid for ttl. It must
+// run on the machine the ask came from (host): the hook reads allows only from its own machine.
+func (s Store) Answer(id, answer, host string, ttl time.Duration, now time.Time) (Ask, error) {
+	a, p, err := s.find(id)
+	if err != nil {
+		return a, err
 	}
 	if a.Host != host {
 		return a, fmt.Errorf("guard ask %s came from %s, not %s: write the allow there", id, a.Host, host)
 	}
-	return a, writeJSON(filepath.Join(s.Dir, "allow", id+".json"), allow{ID: id, Key: key(a.Session, a.Command), Expires: now.Add(ttl)})
+	if strings.EqualFold(strings.TrimSpace(answer), AllowAnswer) {
+		al := allow{ID: id, Key: key(a.Session, a.Command), Expires: now.Add(ttl)}
+		if err := writeJSON(filepath.Join(s.Dir, "allow", slot(a.Session, a.Command)+".json"), al); err != nil {
+			return a, err
+		}
+	}
+	a.Answered = strings.TrimSpace(answer)
+	return a, writeJSON(p, a)
 }
 
 // Consume uses up the allow for this session and exact command, if one exists and has not expired. The allow file is
 // renamed away first, so two calls at once cannot both use it; an expired one is removed too.
 func (s Store) Consume(session, command string, now time.Time) (bool, error) {
-	id := ID(session, command)
-	p := filepath.Join(s.Dir, "allow", id+".json")
+	p := filepath.Join(s.Dir, "allow", slot(session, command)+".json")
 	taken := fmt.Sprintf("%s.taken.%d.%d", p, os.Getpid(), now.UnixNano())
 	if err := os.Rename(p, taken); errors.Is(err, fs.ErrNotExist) {
 		return false, nil

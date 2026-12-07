@@ -25,22 +25,28 @@ func guardOn(crius string) (bool, error) {
 }
 
 // denyDestructive refuses a Bash command that matches a guarded rule (package guard) unless the owner allowed that exact
-// command in this session once; a new refusal posts a NEED-OWNER card to crius:lead. It returns whether it refused.
+// command in this session once; a new refusal posts a NEED-OWNER card to crius:lead. Only sessions in
+// bypassPermissions mode (every T3 thread) are guarded: elsewhere Claude Code's own ask prompt still stands. It
+// returns whether it refused.
 func denyDestructive(raw []byte, session, tool, cwd string, now time.Time) (bool, error) {
 	if tool != "Bash" {
 		return false, nil
 	}
-	crius := store.Home()
-	if on, err := guardOn(crius); !on {
-		return false, err
-	}
 	var in struct {
+		Mode  string `json:"permission_mode"`
 		Input struct {
 			Command string `json:"command"`
 		} `json:"tool_input"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return false, fmt.Errorf("guard: PreToolUse Bash tool_input: %w", err)
+	}
+	if in.Mode != "bypassPermissions" {
+		return false, nil
+	}
+	crius := store.Home()
+	if on, err := guardOn(crius); !on {
+		return false, err
 	}
 	home, _ := os.UserHomeDir()
 	rules, err := guard.LoadRules(guard.SettingsFiles(home, os.Getenv("CLAUDE_CONFIG_DIR")))
@@ -58,18 +64,22 @@ func denyDestructive(raw []byte, session, tool, cwd string, now time.Time) (bool
 	} else if ok {
 		return false, nil
 	}
-	a, fresh, err := st.Ask(guard.Ask{Session: session, Command: in.Input.Command, Host: guard.Host(), Cwd: cwd, Rule: rule.Pattern}, now)
+	a, fresh, err := st.Ask(guard.Ask{Session: session, Thread: os.Getenv("T3CODE_THREAD_ID"), Command: in.Input.Command,
+		Host: guard.Host(), Cwd: cwd, Rule: rule.Pattern}, now)
+	card := "a card is"
 	if err != nil {
 		errs = append(errs, fmt.Errorf("guard: ask not saved: %w", err))
+		card = "no card could be"
 	} else if fresh {
 		if err := postAsk(crius, a, now); err != nil {
-			errs = append(errs, fmt.Errorf("guard: ask %s not posted: %w", a.ID, err))
+			errs = append(errs, fmt.Errorf("guard: ask %s not posted: %w", a.ID, err), st.Drop(a))
+			card = "no card could be"
 		}
 	}
 	reason := fmt.Sprintf("refused by crius-guard: this matches the owner's ask-first rule `%s` (a destructive command). "+
-		"The owner must allow it: card [guard %s] is in the owner inbox (crius:lead). Wait for the answer; when the owner "+
-		"allows it, run the exact same command again in this session within %d minutes. A changed command needs a new "+
-		"yes. Do not work around this refusal.", rule.Pattern, a.ID, int(guard.AllowFor/time.Minute))
+		"It needs the owner's yes: %s posted to the owner inbox ([guard %s]). The answer is sent to this thread; when "+
+		"the owner allows it, run the exact same command again within %d minutes. A changed command needs a new yes. "+
+		"Do not work around this refusal.", rule.Pattern, card, a.ID, int(guard.AllowFor/time.Minute))
 	out, err := json.Marshal(map[string]any{"hookSpecificOutput": map[string]string{
 		"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}})
 	if err == nil {
@@ -78,19 +88,30 @@ func denyDestructive(raw []byte, session, tool, cwd string, now time.Time) (bool
 	return true, errors.Join(append(errs, err)...)
 }
 
-// postAsk puts the ask on crius.log as a NEED-OWNER line, which the owner inbox turns into a card with two options.
-func postAsk(crius string, a guard.Ask, now time.Time) error {
-	cmd := strings.Join(strings.Fields(a.Command), " ")
-	if r := []rune(cmd); len(r) > 100 {
-		cmd = string(r[:100]) + "…"
+// askText is the NEED-OWNER text for an ask, cut to fit the bus: the folder name first, then the command.
+func askText(a guard.Ask) string {
+	cut := func(s string, n int) string {
+		if r := []rune(s); len(r) > n {
+			return string(r[:max(n-1, 0)]) + "…"
+		}
+		return s
 	}
 	sess := a.Session
 	if len(sess) > 8 {
 		sess = sess[:8]
 	}
-	text := fmt.Sprintf("[guard %s] Allow once on %s: `%s` (session %s, in %s)? why: matches ask-first rule `%s`. options: %s | Refuse",
-		a.ID, a.Host, cmd, sess, filepath.Base(a.Cwd), a.Rule, guard.AllowAnswer)
-	line, err := store.FormatLine("NEED-OWNER", "crius", "guard", text, "crius:lead", now)
+	build := func(cmd string) string {
+		return fmt.Sprintf("[guard %s] Allow once on %s: `%s` (session %s, in %s)? why: matches ask-first rule `%s`. options: %s | Refuse",
+			a.ID, cut(a.Host, 24), cmd, sess, cut(filepath.Base(a.Cwd), 30), cut(a.Rule, 40), guard.AllowAnswer)
+	}
+	cmd := strings.Join(strings.Fields(a.Command), " ")
+	room := store.MaxLen - len([]rune(build("")))
+	return build(cut(cmd, room))
+}
+
+// postAsk puts the ask on crius.log as a NEED-OWNER line, which the owner inbox turns into a card with two options.
+func postAsk(crius string, a guard.Ask, now time.Time) error {
+	line, err := store.FormatLine("NEED-OWNER", "crius", "guard", askText(a), "crius:lead", now)
 	if err != nil {
 		return err
 	}

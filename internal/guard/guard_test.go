@@ -71,6 +71,16 @@ func TestMatch(t *testing.T) {
 		{`git branch "-D" x`, "git branch -D *", "quoted word"},
 		{"kubectl --context dev delete pod x", "kubectl * delete *", "middle glob"},
 		{"echo probe:hello", "echo probe:*", "legacy :* prefix form"},
+		{"bash -lc 'git branch -D x'", "git branch -D *", "bash -lc"},
+		{"sh -ec 'git reset --hard'", "git reset --hard*", "sh -ec"},
+		{"bash <<'EOF'\ngit branch -D x\nEOF", "git branch -D *", "here-doc to bash"},
+		{"eval 'git reset --hard'", "git reset --hard*", "eval"},
+		{"timeout 30 git push --force", "git push --force*", "timeout"},
+		{"nice -n 5 git reset --hard", "git reset --hard*", "nice -n"},
+		{"git branch | xargs -n 1 git branch -D", "git branch -D *", "xargs"},
+		{"sudo -u bob git reset --hard", "git reset --hard*", "sudo -u"},
+		{"env -u FOO git reset --hard", "git reset --hard*", "env -u"},
+		{"git --git-dir .git reset --hard", "git reset --hard*", "git --git-dir with a space"},
 		{"git branch -d old", "", "lower-case -d is not -D"},
 		{"git push origin x", "", "no force"},
 		{"echo 'git push --force'", "", "text, not a command"},
@@ -115,7 +125,7 @@ func TestAllowWorksOnceForTheExactCommandAndSession(t *testing.T) {
 	if err != nil || !fresh || !strings.HasPrefix(a.ID, "g") {
 		t.Fatalf("Ask = %+v %v %v", a, fresh, err)
 	}
-	if _, err := s.Allow(a.ID, "mac", 15*time.Minute, t0.Add(time.Minute)); err != nil {
+	if _, err := s.Answer(a.ID, "Allow once", "mac", 15*time.Minute, t0.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ sess, cmd string }{{"sess-2", "git push --force"}, {"sess-1", "git push --force "}, {"sess-1", "git push --force x"}} {
@@ -137,7 +147,7 @@ func TestAllowExpires(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Allow(a.ID, "mac", 15*time.Minute, t0); err != nil {
+	if _, err := s.Answer(a.ID, "Allow once", "mac", 15*time.Minute, t0); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := s.Consume("s", "git branch -D x", t0.Add(16*time.Minute)); err != nil || ok {
@@ -148,20 +158,46 @@ func TestAllowExpires(t *testing.T) {
 	}
 }
 
-// The same refused command asks once: a session that retries does not flood the owner's inbox.
-func TestAskOnceWhilePending(t *testing.T) {
+// While an ask is open the same refused command asks once; once the owner answered (allowed or refused), or a day
+// passed, the next refusal posts a new card with a new id (so the inbox never takes it for a repeat).
+func TestAskAgainOnlyAfterAnAnswerOrADay(t *testing.T) {
+	for _, answer := range []string{"Allow once", "Refuse"} {
+		s := store(t)
+		in := Ask{Session: "s", Command: "git branch -D x", Host: "mac"}
+		a, fresh, err := s.Ask(in, t0)
+		if err != nil || !fresh {
+			t.Fatal(fresh, err)
+		}
+		b, fresh, err := s.Ask(in, t0.Add(time.Hour))
+		if err != nil || fresh || b.ID != a.ID {
+			t.Fatalf("open ask posted again: fresh=%v id=%s want %s, %v", fresh, b.ID, a.ID, err)
+		}
+		if _, err := s.Answer(a.ID, answer, "mac", time.Minute, t0.Add(2*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		c, fresh, err := s.Ask(in, t0.Add(3*time.Hour))
+		if err != nil || !fresh || c.ID == a.ID {
+			t.Fatalf("after %q: fresh=%v id=%s (old %s), %v; want a new card", answer, fresh, c.ID, a.ID, err)
+		}
+	}
+	s := store(t)
+	in := Ask{Session: "s", Command: "git branch -D y", Host: "mac"}
+	s.Ask(in, t0)
+	if _, fresh, _ := s.Ask(in, t0.Add(25*time.Hour)); !fresh {
+		t.Fatal("an unanswered ask a day old is not asked again")
+	}
+}
+
+// A card that could not be posted is dropped, so the next refusal posts again.
+func TestDroppedAskIsAskedAgain(t *testing.T) {
 	s := store(t)
 	in := Ask{Session: "s", Command: "git branch -D x", Host: "mac"}
-	a, fresh, err := s.Ask(in, t0)
-	if err != nil || !fresh {
-		t.Fatal(fresh, err)
+	a, _, _ := s.Ask(in, t0)
+	if err := s.Drop(a); err != nil {
+		t.Fatal(err)
 	}
-	b, fresh, err := s.Ask(in, t0.Add(time.Hour))
-	if err != nil || fresh || b.ID != a.ID {
-		t.Fatalf("second Ask: fresh=%v id=%s want %s, %v", fresh, b.ID, a.ID, err)
-	}
-	if _, fresh, _ = s.Ask(in, t0.Add(25*time.Hour)); !fresh {
-		t.Fatal("an ask a day old is not asked again")
+	if _, fresh, _ := s.Ask(in, t0.Add(time.Minute)); !fresh {
+		t.Fatal("a dropped ask was not asked again")
 	}
 }
 
@@ -170,11 +206,23 @@ func TestAskOnceWhilePending(t *testing.T) {
 func TestAllowOnOtherHostRefused(t *testing.T) {
 	s := store(t)
 	a, _, _ := s.Ask(Ask{Session: "s", Command: "git branch -D x", Host: "legion"}, t0)
-	if _, err := s.Allow(a.ID, "mac", 15*time.Minute, t0); err == nil || !strings.Contains(err.Error(), "legion") {
+	if _, err := s.Answer(a.ID, "Allow once", "mac", 15*time.Minute, t0); err == nil || !strings.Contains(err.Error(), "legion") {
 		t.Fatalf("Allow on another host: %v", err)
 	}
-	if _, err := s.Allow("g0000000000000000", "mac", time.Minute, t0); err == nil {
-		t.Fatal("Allow of an unknown ask gave no error")
+	if _, err := s.Answer("g0000000000000000", "Allow once", "mac", time.Minute, t0); err == nil {
+		t.Fatal("Answer of an unknown ask gave no error")
+	}
+}
+
+// "Refuse" closes the ask but writes no allow.
+func TestRefuseWritesNoAllow(t *testing.T) {
+	s := store(t)
+	a, _, _ := s.Ask(Ask{Session: "s", Command: "git branch -D x", Host: "mac"}, t0)
+	if _, err := s.Answer(a.ID, "Refuse", "mac", time.Minute, t0); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.Consume("s", "git branch -D x", t0); ok {
+		t.Fatal("Refuse let the command through")
 	}
 }
 
