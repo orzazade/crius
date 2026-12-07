@@ -520,7 +520,7 @@ func storeSections(db *sql.DB, in Input, now time.Time, maxItems int) ([]string,
 			out = append(out, "  "+clip(it, 110))
 		}
 	}
-	events := func(cond string) ([]string, error) {
+	events := func(cond string, keep func(project, actor string) bool) ([]string, error) {
 		// An OWNER line (the owner's own words relayed by Crius) says so: it lists with the decisions.
 		rows, err := db.Query("select ts, project, actor, coalesce(refs, ''), case kind when 'owner' then 'OWNER ' || text"+
 			" else text end from event where ts >= ? and ("+cond+
@@ -535,6 +535,9 @@ func storeSections(db *sql.DB, in Input, now time.Time, maxItems int) ([]string,
 			var ts, project, actor, refs, text string
 			if err := rows.Scan(&ts, &project, &actor, &refs, &text); err != nil {
 				return nil, err
+			}
+			if keep != nil && !keep(project, actor) {
+				continue
 			}
 			to := ""
 			if refs != "" {
@@ -554,13 +557,19 @@ func storeSections(db *sql.DB, in Input, now time.Time, maxItems int) ([]string,
 		}
 		return items, rows.Err()
 	}
-	for _, l := range []struct{ name, cond string }{
-		{"Verified by Crius or QA", "kind = 'verified' and ((project = 'crius' and actor = 'lead') or actor = 'qa' or" +
-			" actor like 'qa-%')"},
-		{"Blocked", "kind = 'blocked'"},
-		{"Decisions", "kind in ('decision', 'owner')"},
+	// QA is store.IsQARole (qa, qa<digits>, qa-*; not qaboss), as verify.go reads it: SQL narrows, Go decides.
+	isQA := func(project, actor string) bool {
+		return project == "crius" && actor == "lead" || store.IsQARole(actor)
+	}
+	for _, l := range []struct {
+		name, cond string
+		keep       func(project, actor string) bool
+	}{
+		{"Verified by Crius or QA", "kind = 'verified' and ((project = 'crius' and actor = 'lead') or actor like 'qa%')", isQA},
+		{"Blocked", "kind = 'blocked'", nil},
+		{"Decisions", "kind in ('decision', 'owner')", nil},
 	} {
-		items, err := events(l.cond)
+		items, err := events(l.cond, l.keep)
 		if err != nil {
 			return nil, err
 		}

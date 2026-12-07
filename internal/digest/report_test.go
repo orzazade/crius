@@ -908,3 +908,19 @@ func TestBuildCountsTheRoutineBusLines(t *testing.T) {
 		t.Fatal(r.Text)
 	}
 }
+
+// The verified list counts QA by the one rule (store.IsQARole): a team QA role qa<digits> counts, qaboss does not.
+func TestVerifiedListCountsQARolesByTheOneRule(t *testing.T) {
+	db := open(t)
+	since := now.Add(-9 * time.Hour)
+	verified(t, db, since.Add(time.Hour), "quotes:qa1", "quotes:lead", "q#1 · by qa1")
+	verified(t, db, since.Add(2*time.Hour), "quotes:qaboss", "quotes:lead", "q#2 · by qaboss")
+	r, err := Build(db, Input{Since: since, Quota: &quota.Report{Status: "complete", Now: now}, Health: &recall.Health{Status: "complete"}}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "Verified by Crius or QA: 1\n  quotes:qa1 -> quotes:lead " + since.Add(time.Hour).Format("15:04") + " q#1 · by qa1\n"
+	if !strings.Contains(r.Text, want) {
+		t.Fatalf("want %q in\n%s", want, r.Text)
+	}
+}
