@@ -18,6 +18,7 @@ cat > "$tmp/bin/systemctl" <<'EOF'
 d=$FAKE_UNITS
 case "$*" in
 "show * -p Id -p NeedDaemonReload")
+  [ -n "${FAKE_BADSHAPE:-}" ] && printf 'NeedDaemonReload=yes\n\n'
   for u in a.service ${FAKE_PENDING:-}; do echo "Id=$u"; case " ${FAKE_PENDING:-} " in *" $u "*) echo NeedDaemonReload=yes ;; *) echo NeedDaemonReload=no ;; esac; echo; done ;;
 "show -p UnitFileState --value "*)
   [ -n "${FAKE_FAIL_SHOW:-}" ] && exit 1
@@ -109,6 +110,11 @@ out=$(FAKE_PENDING="quotes-api.service" "$tool" apply 2>&1); rc=$?
 out=$(FAKE_PENDING="quotes-api.service" "$tool" undo 2>&1); rc=$?
 [ $rc = 3 ] && [ -e "$CRIUS_NEVER_SLEEP_REC" ] && [ "$(ls "$tmp/units" | wc -l | tr -d ' ')" = 5 ] \
   && ok "pending daemon reload refuses undo" || bad "pending undo rc=$rc" "$out"
+
+# 8b: show output in another shape (a yes line with no Id before it) refuses, never reads as "none pending"
+reset
+out=$(FAKE_BADSHAPE=1 "$tool" apply 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"changed shape"* ]] && [ -z "$(ls "$tmp/units")" ] && ok "unparsed pending unit refuses apply" || bad "bad shape rc=$rc" "$out"
 
 # 9: mask fails part way: apply fails, and undo still puts back the state before
 reset

@@ -19,9 +19,11 @@ state() { systemctl show -p UnitFileState --value "$1"; }
 # pending lists the loaded units that wait for a daemon reload. mask and unmask reload systemd, which would pick up
 # another team's unit edits; '*' is needed: without a unit name, show prints the manager, not the units.
 pending() {
-  local units p
+  local units p n
   units=$(systemctl show '*' -p Id -p NeedDaemonReload) || { echo "box-never-sleep: systemctl show '*' failed" >&2; return 1; }
   p=$(printf '%s\n' "$units" | /usr/bin/grep -B1 '^NeedDaemonReload=yes' | sed -n 's/^Id=//p' | tr '\n' ' ')
+  n=$(printf '%s\n' "$units" | /usr/bin/grep -c '^NeedDaemonReload=yes')
+  [ "$n" = "$(echo $p | wc -w | tr -d ' ')" ] || { echo "box-never-sleep: refused: $n units wait for a reload but $(echo $p | wc -w | tr -d ' ') were named; the show output changed shape" >&2; return 1; }
   [ -z "$p" ] && return 0
   echo "box-never-sleep: refused: $(echo $p | wc -w | tr -d ' ') loaded units wait for a daemon reload, and mask/unmask would do it (one changed unit file marks most units): $p" >&2
   return 3
