@@ -386,12 +386,19 @@ func span(d time.Duration) string {
 // Each account whose sign-in needs renewing (WARN, EXPIRED) also gets an owner-queue card (signinCards).
 func signins(d Deps, st *state) [][2]string {
 	out, due, fine := signinAlerts(d, st)
-	return append(out, signinCards(d, st, due, fine)...)
+	more, open := signinCards(d, st, due, fine)
+	for i, a := range out {
+		if id := open[a[0]]; id != "" { // Crius posts no second NEED-OWNER for it
+			out[i][1] += "; owner queue card " + id + " is open"
+		}
+	}
+	return append(out, more...)
 }
 
-// signinAlerts are the alerts of signins, and the rows whose sign-in alerts (due: past the second-failure rule) or is
-// OK (fine), for signinCards.
-func signinAlerts(d Deps, st *state) (out [][2]string, due []SigninRow, fine []string) {
+// signinAlerts are the alerts of signins, the rows whose sign-in alerts (due: past the second-failure rule), and the
+// accounts whose card is to close (fine: OK, or off accounts.toml) with why, for signinCards.
+func signinAlerts(d Deps, st *state) (out [][2]string, due []SigninRow, fine map[string]string) {
+	fine = map[string]string{}
 	day := d.Now.Format("2006-01-02")
 	if st.Signin == nil {
 		st.Signin = map[string]string{}
@@ -424,6 +431,7 @@ func signinAlerts(d Deps, st *state) (out [][2]string, due []SigninRow, fine []s
 	}
 	for _, r := range w.Rows {
 		if r.OffList {
+			fine[r.Name] = noLongerWatched
 			continue
 		}
 		if r.State == SigninUnread {
@@ -437,7 +445,7 @@ func signinAlerts(d Deps, st *state) (out [][2]string, due []SigninRow, fine []s
 			raise("signin:"+r.Name+":"+r.State, r.alert(loc))
 			due = append(due, r)
 		} else {
-			fine = append(fine, r.Name)
+			fine[r.Name] = "the sign-in is OK again"
 		}
 	}
 	for _, h := range slices.Sorted(maps.Keys(w.Unread)) {
@@ -476,6 +484,9 @@ type signCard struct{ State, ID string }
 // cardFrom is who the sign-in cards are from.
 const cardFrom = "crius:wakewatch"
 
+// queueList reads the owner queue (a test gives a read that fails after reading the rows).
+var queueList = ownerqueue.List
+
 // cardHead opens the title of an account's card for a state, "" for a state with no card: only a renewal (WARN,
 // EXPIRED) is the owner's to do; UNKNOWN and UNREAD wake Crius only. The queue's rows are matched by it, so the queue
 // decides which card is open, never wakewatch.json alone (review of a6b3c4e5, P2-1: a state save that failed opened a
@@ -496,30 +507,39 @@ func isCard(row ownerqueue.Row, name string) bool {
 		strings.HasPrefix(row.Title, cardHead(name, SigninExpired)))
 }
 
+// noLongerWatched closes the card of an account off accounts.toml or no longer in Accounts.
+const noLongerWatched = "account no longer watched"
+
 // signinCards keeps one owner-queue card per account whose sign-in needs renewing (due, WARN or EXPIRED), so the owner
 // sees it without Crius. The open cards are read from the queue on each run: a card open for the account's state is
-// kept; WARN to EXPIRED closes the open card and opens a new one; an account OK again (fine) has its open cards closed.
-// Any other state (UNKNOWN, UNREAD: a box off at night) neither opens nor closes a card and leaves st.SigninCards as it
-// is. A card the owner answered (st.SigninCards names it) is not opened again while its state lasts. A queue never set
-// up is passed over, as queueAsks does; any other failure is said once a day.
-func signinCards(d Deps, st *state, due []SigninRow, fine []string) [][2]string {
+// kept; WARN to EXPIRED closes the open card and opens a new one; an account OK again or off accounts.toml (fine), or no
+// longer in Accounts, has its open cards closed. Any other state (UNKNOWN, UNREAD: a box off at night) neither opens nor
+// closes a card and leaves st.SigninCards as it is. A card the owner answered (st.SigninCards names it) is not opened
+// again while its state lasts. A queue never set up is passed over, as queueAsks does; any other failure is said once a
+// day, and a read that gave the rows with an error (a Repeat row's tell could not be saved) still keeps the cards.
+// opened is the open card of each due alert key ("signin:<account>:<state>"), for the wake to name.
+func signinCards(d Deps, st *state, due []SigninRow, fine map[string]string) (out [][2]string, opened map[string]string) {
 	if st.SigninCards == nil {
 		st.SigninCards = map[string]signCard{}
 	}
-	fail := func(err error) [][2]string {
+	opened = map[string]string{}
+	fail := func(err error) ([][2]string, map[string]string) {
 		day := d.Now.Format("2006-01-02")
-		if st.Signin["signin-card:failed"] == day {
-			return nil
+		if st.Signin["signin-card:failed"] != day {
+			st.Signin["signin-card:failed"] = day
+			out = append(out, [2]string{"signin-card:failed", "wakewatch could not keep the renew card in the owner queue: " + err.Error()})
 		}
-		st.Signin["signin-card:failed"] = day
-		return [][2]string{{"signin-card:failed", "wakewatch could not keep the renew card in the owner queue: " + err.Error()}}
+		return out, opened
 	}
-	q, err := ownerqueue.List(d.Home, d.Now)
+	q, err := queueList(d.Home, d.Now)
 	if errors.Is(err, ownerqueue.ErrNotSetUp) {
-		return nil
+		return nil, opened
+	}
+	if err != nil && q == nil {
+		return fail(err)
 	}
 	if err != nil {
-		return fail(err)
+		fail(err)
 	}
 	open := func(name string) []ownerqueue.Row {
 		var out []ownerqueue.Row
@@ -530,13 +550,20 @@ func signinCards(d Deps, st *state, due []SigninRow, fine []string) [][2]string 
 		}
 		return out
 	}
-	for _, n := range fine {
+	for n, why := range fine {
 		for _, c := range open(n) {
-			if err := closeCard(d, c.ID, "the sign-in is OK again"); err != nil {
+			if err := closeCard(d, c.ID, why); err != nil {
 				return fail(err)
 			}
 		}
 		delete(st.SigninCards, n)
+	}
+	for _, c := range q.Rows {
+		if c.State == ownerqueue.Open && c.From == cardFrom && !slices.ContainsFunc(Accounts, func(a Account) bool { return isCard(c, a.Name) }) {
+			if err := closeCard(d, c.ID, noLongerWatched); err != nil {
+				return fail(err)
+			}
+		}
 	}
 	for _, r := range due {
 		head := cardHead(r.Name, r.State)
@@ -548,6 +575,7 @@ func signinCards(d Deps, st *state, due []SigninRow, fine []string) [][2]string 
 			if strings.HasPrefix(c.Title, head) {
 				kept = true
 				st.SigninCards[r.Name] = signCard{r.State, c.ID}
+				opened["signin:"+r.Name+":"+r.State] = c.ID
 				continue
 			}
 			if err := closeCard(d, c.ID, "the sign-in is "+r.State+" now: a new card replaces this one"); err != nil {
@@ -562,8 +590,9 @@ func signinCards(d Deps, st *state, due []SigninRow, fine []string) [][2]string 
 			return fail(err)
 		}
 		st.SigninCards[r.Name] = signCard{r.State, id}
+		opened["signin:"+r.Name+":"+r.State] = id
 	}
-	return nil
+	return out, opened
 }
 
 // closeCard answers card id for wakewatch. A card no longer open when Answer runs (the owner answered it after the

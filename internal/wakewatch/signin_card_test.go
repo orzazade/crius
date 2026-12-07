@@ -2,6 +2,7 @@ package wakewatch
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 
@@ -283,5 +284,88 @@ func TestSigninCardCloseOfAnAnsweredCardIsFine(t *testing.T) {
 	}
 	if err := closeCard(Deps{Home: home, Now: signinNow}, id, "the sign-in is OK again"); err != nil {
 		t.Fatalf("closing a card the owner answered: %v", err)
+	}
+}
+
+// review 3 of 3b7f5106, P2: an account taken off accounts.toml (OffList) has its open card closed.
+func TestSigninCardOfAnOffListAccountCloses(t *testing.T) {
+	a := withCardAccount(t)
+	home := cardHome(t)
+	f := func() *fake {
+		return &fake{signin: reads(t, map[string]string{a.Name: "ends-soon.json"}), login: logins(map[string]string{a.Name: "0123456789ab"})}
+	}
+	runAll(t, home, signinNow, f())
+	if rows := openCards(cardRows(t, home, signinNow)); len(rows) != 1 {
+		t.Fatalf("positive control: no open card: %+v", rows)
+	}
+	dir := t.TempDir()
+	testutil.Write(t, filepath.Join(dir, ".claude.json"), `{"oauthAccount":{"accountUuid":"uuid-listed-test"}}`)
+	testutil.Write(t, filepath.Join(home, "accounts.toml"), "[[account]]\nname = \"listed\"\nplan = \"max\"\ndirs = [\""+dir+"\"]\n")
+	runAll(t, home, signinNow.Add(5*time.Minute), f())
+	rows := cardRows(t, home, signinNow)
+	if len(rows) != 1 || rows[0].State != ownerqueue.Answered || !strings.Contains(rows[0].Answer, "no longer watched") {
+		t.Fatalf("the off-list account's card stays open: %+v", rows)
+	}
+}
+
+// review 3 of 3b7f5106, P2: a card of an account no longer in Accounts is closed.
+func TestSigninCardOfADroppedAccountCloses(t *testing.T) {
+	old := Accounts
+	a := withCardAccount(t)
+	home := cardHome(t)
+	runSignin(t, home, signinNow, map[string]string{a.Name: "ends-soon.json"})
+	if rows := openCards(cardRows(t, home, signinNow)); len(rows) != 1 {
+		t.Fatalf("positive control: no open card: %+v", rows)
+	}
+	Accounts = old
+	runSignin(t, home, signinNow.Add(5*time.Minute), nil)
+	rows := cardRows(t, home, signinNow)
+	if len(rows) != 1 || rows[0].State != ownerqueue.Answered || rows[0].Answer != "account no longer watched" {
+		t.Fatalf("the dropped account's card stays open: %+v", rows)
+	}
+}
+
+// review 3 of 3b7f5106, P3: the wake to Crius names the open card, so Crius posts no second NEED-OWNER.
+func TestSigninWakeNamesTheOpenCard(t *testing.T) {
+	a := withCardAccount(t)
+	home := cardHome(t)
+	got := runSignin(t, home, signinNow, map[string]string{a.Name: "ends-soon.json"})
+	if len(got) != 1 || !strings.HasSuffix(got[0], "; owner queue card q1 is open") {
+		t.Fatalf("WARN wake: %q", got)
+	}
+	got = runSignin(t, home, signinNow.Add(time.Hour), map[string]string{a.Name: "ended.json"})
+	if len(got) != 1 || !strings.HasSuffix(got[0], "; owner queue card q2 is open") {
+		t.Fatalf("EXPIRED wake: %q", got)
+	}
+}
+
+// review 3 of 3b7f5106, P3: a queue read that gives the rows and an error (a Repeat row's tell could not be saved) still
+// keeps the cards; the error is said once a day.
+func TestSigninCardCarriesOnWhenListGivesRowsAndAnError(t *testing.T) {
+	a := withCardAccount(t)
+	home := cardHome(t)
+	old := queueList
+	queueList = func(home string, now time.Time) (*ownerqueue.Queue, error) {
+		q, err := ownerqueue.List(home, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return q, errors.New("tell: save failed")
+	}
+	t.Cleanup(func() { queueList = old })
+	soon := map[string]string{a.Name: "ends-soon.json"}
+	n := 0
+	for _, m := range []int{0, 25, 50} {
+		for _, s := range runCards(t, home, signinNow.Add(time.Duration(m)*time.Minute), soon) {
+			if strings.Contains(s, "renew card") && strings.Contains(s, "tell: save failed") {
+				n++
+			}
+		}
+	}
+	if rows := openCards(cardRows(t, home, signinNow)); len(rows) != 1 {
+		t.Fatalf("the card was not kept: %+v", rows)
+	}
+	if n != 1 {
+		t.Fatalf("the error was said %d times, want 1", n)
 	}
 }
