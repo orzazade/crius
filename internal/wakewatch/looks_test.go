@@ -107,6 +107,7 @@ var notLooks = map[string]string{
 	"queue-failed":      "a write into the owner queue failed",
 	"restore":           "a tab that would restore on another folder",
 	"screen":            "a tab asking",
+	"signin-card":       "a sign-in card could not be put in or closed in the owner queue",
 	"statelog-failed":   "a write of the screen-versus-state log failed",
 	"stopped":           "a tab stopped",
 	"swap":              "swap above the line",

@@ -191,6 +191,7 @@ type state struct {
 	RigBoot     map[string]time.Time // project -> the boot rigDown last looked at for it: a newer one is a boot since
 	TabsGone    map[string]bool      // surface ids cmux has no tab for, said once in wakewatch-state.log while they stay gone (wrongFolder)
 	Signin      map[string]string    // sign-in alert key (account and state) -> the day it was raised (signin.go)
+	SigninCards map[string]signCard  // account -> the owner-queue card open for its sign-in state (signin.go)
 	SigninMiss  map[string]int       // read (status:<account>, login:<account>, spool:<host>) -> runs in a row it failed (signin.go)
 	LookMiss    map[string]int       // failed-look alert key -> runs in a row it was raised (looks.go)
 	T3Spells    map[string]t3Spell   // "<project:role> <thread>" of each T3 builder -> its idle stretch (t3builder.go)
