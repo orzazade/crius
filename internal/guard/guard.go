@@ -276,8 +276,12 @@ type allow struct {
 	Expires time.Time `json:"expires"`
 }
 
-// Store keeps asks and allows in Dir ($CRIUS_HOME/state/guard).
-type Store struct{ Dir string }
+// Store keeps asks and allows in Dir ($CRIUS_HOME/state/guard). RowClosed, when set, reports whether the inbox row of
+// card id is no longer open (answered or settled outside crius-queue answer): such an ask is closed too.
+type Store struct {
+	Dir       string
+	RowClosed func(id string) bool
+}
 
 const (
 	AskAgainAfter = 24 * time.Hour   // an unanswered ask older than this is posted again
@@ -345,7 +349,8 @@ func (s Store) Ask(a Ask, now time.Time) (Ask, bool, error) {
 	p := s.askPath(a.Session, a.Command)
 	if raw, err := os.ReadFile(p); err == nil {
 		var old Ask
-		if json.Unmarshal(raw, &old) == nil && old.Answered == "" && now.Sub(old.Created) < AskAgainAfter {
+		if json.Unmarshal(raw, &old) == nil && old.Answered == "" && now.Sub(old.Created) < AskAgainAfter &&
+			(s.RowClosed == nil || !s.RowClosed(old.ID)) {
 			return old, false, nil
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {

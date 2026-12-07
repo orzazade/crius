@@ -25,8 +25,9 @@ func guardOn(crius string) (bool, error) {
 }
 
 // denyDestructive refuses a Bash command that matches a guarded rule (package guard) unless the owner allowed that exact
-// command in this session once; a new refusal posts a NEED-OWNER card to crius:lead. Only sessions in
-// bypassPermissions mode (every T3 thread) are guarded: elsewhere Claude Code's own ask prompt still stands. It
+// command in this session once; a new refusal posts a NEED-OWNER card to crius:lead. Only T3 threads are guarded
+// (T3CODE_THREAD_ID set, bypassPermissions mode): the answer is sent to that thread, and elsewhere Claude Code's own
+// ask prompt still stands. The allowed call gets an explicit allow, so Claude Code does not ask a second time. It
 // returns whether it refused.
 func denyDestructive(raw []byte, session, tool, cwd string, now time.Time) (bool, error) {
 	if tool != "Bash" {
@@ -41,7 +42,8 @@ func denyDestructive(raw []byte, session, tool, cwd string, now time.Time) (bool
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return false, fmt.Errorf("guard: PreToolUse Bash tool_input: %w", err)
 	}
-	if in.Mode != "bypassPermissions" {
+	thread := os.Getenv("T3CODE_THREAD_ID")
+	if in.Mode != "bypassPermissions" || thread == "" {
 		return false, nil
 	}
 	crius := store.Home()
@@ -57,14 +59,14 @@ func denyDestructive(raw []byte, session, tool, cwd string, now time.Time) (bool
 	if err != nil || !hit {
 		return false, err
 	}
-	st := guard.Store{Dir: filepath.Join(crius, "state", "guard")}
+	st := guard.Store{Dir: filepath.Join(crius, "state", "guard"), RowClosed: rowClosed(crius)}
 	var errs []error
 	if ok, err := st.Consume(session, in.Input.Command, now); err != nil {
 		errs = append(errs, fmt.Errorf("guard: allow not read, refused: %w", err)) // never let through on an error
 	} else if ok {
-		return false, nil
+		return false, decide("allow", "allowed once by the owner (crius-guard)")
 	}
-	a, fresh, err := st.Ask(guard.Ask{Session: session, Thread: os.Getenv("T3CODE_THREAD_ID"), Command: in.Input.Command,
+	a, fresh, err := st.Ask(guard.Ask{Session: session, Thread: thread, Command: in.Input.Command,
 		Host: guard.Host(), Cwd: cwd, Rule: rule.Pattern}, now)
 	card := "a card is"
 	if err != nil {
@@ -80,12 +82,40 @@ func denyDestructive(raw []byte, session, tool, cwd string, now time.Time) (bool
 		"It needs the owner's yes: %s posted to the owner inbox ([guard %s]). The answer is sent to this thread; when "+
 		"the owner allows it, run the exact same command again within %d minutes. A changed command needs a new yes. "+
 		"Do not work around this refusal.", rule.Pattern, card, a.ID, int(guard.AllowFor/time.Minute))
+	return true, errors.Join(append(errs, decide("deny", reason))...)
+}
+
+// decide prints Claude Code's PreToolUse decision.
+func decide(decision, reason string) error {
 	out, err := json.Marshal(map[string]any{"hookSpecificOutput": map[string]string{
-		"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}})
+		"hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": reason}})
 	if err == nil {
 		_, err = os.Stdout.Write(out)
 	}
-	return true, errors.Join(append(errs, err)...)
+	return err
+}
+
+// rowClosed reports whether the owner inbox row of guard card id exists and is no longer open: answered in chat, or
+// settled by Crius, without crius-queue answer closing the ask. A row not synced yet counts as open.
+func rowClosed(crius string) func(string) bool {
+	return func(id string) bool {
+		raw, err := os.ReadFile(filepath.Join(crius, "state", "owner-queue.jsonl"))
+		if err != nil {
+			return false
+		}
+		for _, l := range strings.Split(string(raw), "\n") {
+			if !strings.Contains(l, "[guard "+id+"]") {
+				continue
+			}
+			var r struct {
+				State string `json:"state"`
+			}
+			if json.Unmarshal([]byte(l), &r) == nil && r.State != "" && r.State != "open" {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // askText is the NEED-OWNER text for an ask, cut to fit the bus: the folder name first, then the command.

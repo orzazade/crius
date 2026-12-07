@@ -18,7 +18,8 @@ func TestGuardCardAnswerAllowsAndTellsTheThread(t *testing.T) {
 		allowed                bool
 	}{
 		{"owner allows", "owner", "Allow once", "The owner allowed `git branch -D old` once", true},
-		{"owner refuses", "owner", "Refuse", "The owner refused `git branch -D old`", false},
+		{"owner refuses", "owner", "Refuse", "The owner answered \"Refuse\", not an allow, for `git branch -D old`", false},
+		{"owner says yes", "owner", "yes", "The owner answered \"yes\", not an allow, for `git branch -D old`", false},
 		{"not the owner", "crius", "Allow once", "", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -65,5 +66,31 @@ func TestAllowOnceOnAPlainCardWritesNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(h, "state", "guard")); !os.IsNotExist(err) {
 		t.Fatalf("a plain card touched the guard store: %v", err)
+	}
+}
+
+// Review 2 P2-4: when the thread cannot be told, the answer and the allow are still saved and the command exits 0
+// (the inbox pane would show "Not sent", and a retry would fail as already answered).
+func TestGuardThreadNotToldStillSucceeds(t *testing.T) {
+	h := setup(t, "")
+	fake := filepath.Join(h, "fake-t3")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho no such thread >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("T3CODE_CLI_PATH", fake)
+	st := guard.Store{Dir: filepath.Join(h, "state", "guard")}
+	a, _, err := st.Ask(guard.Ask{Session: "s", Thread: "mcp:gone", Command: "git branch -D old", Host: guard.Host()}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(h, "bus", "cortex.log"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("2026-10-30T09:00 NEED-OWNER crius:guard -> crius:lead — [guard " + a.ID + "] Allow once? options: Allow once | Refuse\n")
+	f.Close()
+	cli(t, h, "answer", "q1", "Allow once") // fails the test on a non-nil error
+	if ok, _ := st.Consume("s", "git branch -D old", now.Add(time.Minute)); !ok {
+		t.Fatal("the allow was not saved")
 	}
 }
