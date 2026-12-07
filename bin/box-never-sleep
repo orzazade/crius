@@ -1,33 +1,49 @@
 #!/bin/bash
 # box-never-sleep apply|undo|check: keep a Linux team box (Legion, ThinkPad) from sleeping (PLAN Phase 2 item 1,
 # owner OK 2026-12-07). Run it on the box as crius (passwordless sudo there).
-#   apply  masks the sleep targets that are not masked yet and writes their names to the record, so undo puts
-#          back exactly the state before apply. Refuses when a record exists (a second apply would lose the undo).
+#   apply  masks the sleep targets whose mask is not on disk yet and writes their names to the record, so undo puts
+#          back exactly the state before apply. Refuses when a record exists (a second apply would lose the undo), and
+#          when a unit waits for a daemon reload (mask reloads systemd, which would pick up another team's unit edits).
 #   undo   unmasks the units named in the record and removes it.
-#   check  exits 0 only when every sleep target is masked and logind ignores the lid; prints each failure.
-# Touches no running service: masking a target only stops future sleep requests.
+#   check  exits 0 only when every sleep target is masked on disk (a --runtime mask is gone after a reboot) and the
+#          running logind ignores the lid on battery and on power and has no idle action; prints each failure.
+#          apply never changes logind: the lid settings are set by hand (both boxes already ignore the lid, 12-07).
 set -u -o pipefail
 targets=(sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target)
 rec=${CRIUS_NEVER_SLEEP_REC:-/var/lib/crius/never-sleep.masked}
 
-state() { systemctl show -p LoadState --value "$1"; }
+state() { systemctl show -p UnitFileState --value "$1"; }
+
+logind() { # the running logind's value of property $1, without busctl's type prefix and quotes
+  local v
+  v=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager "$1") || return 1
+  v=${v#s }
+  printf '%s\n' "${v//\"/}"
+}
 
 check() {
-  local bad=0 t s lid cfg
+  local bad=0 t s p v
   for t in "${targets[@]}"; do
     s=$(state "$t") || { echo "FAIL $t: systemctl show failed"; bad=1; continue; }
-    [ "$s" = masked ] || { echo "FAIL $t LoadState=$s"; bad=1; }
+    [ "$s" = masked ] || { echo "FAIL $t UnitFileState=$s"; bad=1; }
   done
-  cfg=$(systemd-analyze cat-config systemd/logind.conf) || { echo "FAIL logind.conf: systemd-analyze failed"; return 1; }
-  lid=$(printf '%s\n' "$cfg" | /usr/bin/grep -E '^[[:space:]]*HandleLidSwitch=' | tail -n 1 | cut -d= -f2-)
-  [ "$lid" = ignore ] || { echo "FAIL HandleLidSwitch=${lid:-default (suspend)}"; bad=1; }
-  [ $bad = 0 ] && echo "OK never-sleep: ${#targets[@]} sleep targets masked, lid ignored"
+  for p in HandleLidSwitch HandleLidSwitchExternalPower IdleAction; do
+    v=$(logind "$p") || { echo "FAIL $p: logind not read"; bad=1; continue; }
+    case "$p=$v" in
+    *=ignore | IdleAction=lock) ;;
+    *) echo "FAIL $p=$v"; bad=1 ;;
+    esac
+  done
+  [ $bad = 0 ] && echo "OK never-sleep: ${#targets[@]} sleep targets masked, logind ignores the lid, no idle action"
   return $bad
 }
 
 case "${1:-}" in
 apply)
   [ -e "$rec" ] && { echo "box-never-sleep: already applied ($rec); run undo first" >&2; exit 2; }
+  units=$(systemctl show --all -p Id -p NeedDaemonReload) || { echo "box-never-sleep: systemctl show --all failed" >&2; exit 1; }
+  pending=$(printf '%s\n' "$units" | /usr/bin/grep -B1 '^NeedDaemonReload=yes' | sed -n 's/^Id=//p' | tr '\n' ' ')
+  [ -n "$pending" ] && { echo "box-never-sleep: refused: these units wait for a daemon reload, and mask would do it: $pending" >&2; exit 3; }
   new=()
   for t in "${targets[@]}"; do
     s=$(state "$t") || { echo "box-never-sleep: systemctl show $t failed" >&2; exit 1; }
