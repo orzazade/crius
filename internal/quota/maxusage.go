@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -35,37 +37,64 @@ type MaxRead struct {
 }
 
 // ParseMaxUsage reads a usage endpoint reply of a Max login. The seven-day share and its reset must be there and the
-// reset ahead of now: a reply without them measured nothing.
+// reset ahead of now: a reply without them measured nothing. Every other seven-day window (seven_day_opus,
+// seven_day_sonnet, any seven_day_*) counts too: a model window at its limit stops the login's work, so the share is the
+// highest open one, with its reset. A share over 100 is a login past its limit: 100. Below 0 is no share.
 func ParseMaxUsage(body []byte, now time.Time) (MaxRead, error) {
 	type win struct {
 		Util   *float64 `json:"utilization"`
 		Resets *string  `json:"resets_at"`
 	}
-	var r struct {
-		Seven *win `json:"seven_day"`
-		Five  *win `json:"five_hour"`
-	}
-	if err := json.Unmarshal(body, &r); err != nil {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
 		return MaxRead{}, errors.New("usage reply is not a JSON object")
 	}
-	if r.Seven == nil || r.Seven.Util == nil || r.Seven.Resets == nil {
-		return MaxRead{}, errors.New("no seven-day share in the usage reply")
+	// window reads one window: ok false when it is not one (null, or an object of other fields).
+	window := func(key string) (pct float64, reset time.Time, ok bool, err error) {
+		var w *win
+		if json.Unmarshal(top[key], &w) != nil || w == nil || w.Util == nil && w.Resets == nil {
+			return 0, time.Time{}, false, nil
+		}
+		if w.Util == nil || w.Resets == nil {
+			return 0, time.Time{}, false, fmt.Errorf("%s in the usage reply has no share or no reset", key)
+		}
+		if reset, err = time.Parse(time.RFC3339, *w.Resets); err != nil {
+			return 0, time.Time{}, false, fmt.Errorf("%s reset %q is not a time", key, *w.Resets)
+		}
+		if *w.Util < 0 {
+			return 0, time.Time{}, false, fmt.Errorf("%s share %v is not a percentage", key, *w.Util)
+		}
+		return math.Min(*w.Util, 100), reset.Truncate(time.Second), true, nil
 	}
-	reset, err := time.Parse(time.RFC3339, *r.Seven.Resets)
+	pct, reset, ok, err := window("seven_day")
 	switch {
 	case err != nil:
-		return MaxRead{}, fmt.Errorf("seven-day reset %q is not a time", *r.Seven.Resets)
+		return MaxRead{}, err
+	case !ok:
+		return MaxRead{}, errors.New("no seven-day share in the usage reply")
 	case !reset.After(now):
 		return MaxRead{}, fmt.Errorf("seven-day reset %s is already past", reset.UTC().Format(time.RFC3339))
-	case *r.Seven.Util < 0 || *r.Seven.Util > 100:
-		return MaxRead{}, fmt.Errorf("seven-day share %v is not a percentage", *r.Seven.Util)
 	}
-	m := MaxRead{SevenPct: *r.Seven.Util, SevenReset: reset.Truncate(time.Second)}
-	if r.Five != nil && r.Five.Util != nil && r.Five.Resets != nil {
-		if fr, err := time.Parse(time.RFC3339, *r.Five.Resets); err == nil && *r.Five.Util >= 0 && *r.Five.Util <= 100 {
-			fr = fr.Truncate(time.Second)
-			m.FivePct, m.FiveReset = r.Five.Util, &fr
+	m := MaxRead{SevenPct: pct, SevenReset: reset}
+	keys := make([]string, 0, len(top))
+	for k := range top {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if !strings.HasPrefix(k, "seven_day_") {
+			continue
 		}
+		p, r, ok, err := window(k)
+		if err != nil {
+			return MaxRead{}, err
+		}
+		if ok && r.After(now) && p > m.SevenPct {
+			m.SevenPct, m.SevenReset = p, r
+		}
+	}
+	if p, r, ok, err := window("five_hour"); err == nil && ok {
+		m.FivePct, m.FiveReset = &p, &r
 	}
 	return m, nil
 }

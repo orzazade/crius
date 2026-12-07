@@ -43,7 +43,7 @@ func TestAMaxUsageReplyWithoutAWeeklyShareIsNoReading(t *testing.T) {
 		"seven_day null": `{"seven_day":null}`,
 		"no reset":       `{"seven_day":{"utilization":5}}`,
 		"past reset":     `{"seven_day":{"utilization":5,"resets_at":"2026-10-16T11:00:00Z"}}`,
-		"not a share":    `{"seven_day":{"utilization":250,"resets_at":"2026-10-19T22:00:00Z"}}`,
+		"not a share":    `{"seven_day":{"utilization":-5,"resets_at":"2026-10-19T22:00:00Z"}}`,
 	} {
 		if _, err := ParseMaxUsage([]byte(body), mNow); err == nil {
 			t.Errorf("%s: want an error", name)
@@ -135,5 +135,29 @@ func TestReadMaxDirReadsOnlyASignInOfTheRowsLogin(t *testing.T) {
 	}
 	if _, err := ReadMaxDir(other, l1, now); err != nil || len(asked) != 1 || asked[0] != keychainService(other) {
 		t.Fatalf("a folder of l1 for l1: %v, asked %q; want its own item read", err, asked)
+	}
+}
+
+// A seven-day share over 100 is a login at its limit: 100, never refused (Lead review). Below 0 is no share.
+func TestASevenDayShareOver100IsClampedTo100(t *testing.T) {
+	m, err := ParseMaxUsage([]byte(`{"seven_day":{"utilization":104.5,"resets_at":"2026-10-19T22:00:00Z"}}`), mNow)
+	if err != nil || m.SevenPct != 100 {
+		t.Fatalf("104.5: %v %v, want 100", m.SevenPct, err)
+	}
+	if _, err := ParseMaxUsage([]byte(`{"seven_day":{"utilization":-1,"resets_at":"2026-10-19T22:00:00Z"}}`), mNow); err == nil {
+		t.Fatal("-1: want an error")
+	}
+}
+
+// Every seven-day window counts (seven_day_opus, seven_day_sonnet, any seven_day_*): the highest is the login's share,
+// as a model window at its limit stops that login's work (Lead review).
+func TestTheHighestSevenDayWindowIsTheShare(t *testing.T) {
+	body := `{"seven_day":{"utilization":40,"resets_at":"2026-10-19T22:00:00Z"},` +
+		`"seven_day_opus":{"utilization":88,"resets_at":"2026-10-19T22:00:00Z"},` +
+		`"seven_day_sonnet":{"utilization":12,"resets_at":"2026-10-19T22:00:00Z"},` +
+		`"seven_day_cowork":null,"seven_day_breakdown":{"x":1},"seven_day_new":{"utilization":91,"resets_at":"2026-10-20T22:00:00Z"}}`
+	m, err := ParseMaxUsage([]byte(body), mNow)
+	if err != nil || m.SevenPct != 91 || !m.SevenReset.Equal(time.Date(2026, 10, 20, 22, 0, 0, 0, time.UTC)) {
+		t.Fatalf("got %v at %v, %v; want 91 at 10-20 22:00", m.SevenPct, m.SevenReset, err)
 	}
 }
