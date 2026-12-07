@@ -124,3 +124,13 @@ func TestGuardLetsThroughWhenOffProdOrHarmless(t *testing.T) {
 		t.Fatalf("guard off, still refused: %q", r)
 	}
 }
+
+// An allow that cannot be read (here the allow folder is a file) refuses: a destructive command is never let through
+// on an error.
+func TestGuardRefusesWhenTheAllowCannotBeRead(t *testing.T) {
+	w := guardWorld(t)
+	testutil.Write(t, filepath.Join(w.crius, "state", "guard", "allow"), "not a folder")
+	if r := deniedFor(t, hookOut(t, w.env(), bashCall(t, "sess-1", "git branch -D old"))); r == "" {
+		t.Fatal("an unreadable allow let the command through")
+	}
+}
