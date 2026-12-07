@@ -94,22 +94,63 @@ func TestSigninCardFollowsTheState(t *testing.T) {
 	}
 }
 
-// A failed read is carded only on the second failed run in a row, as it wakes Crius; the dry run cards nothing.
-func TestSigninUnreadCardWaitsForTheSecondFailure(t *testing.T) {
+// Only a renewal is the owner's (coordinator 12-07): a failed read wakes Crius, on the second failed run in a row as
+// before, and puts no card in the owner queue; the dry run cards nothing either.
+func TestSigninUnreadWakesCriusAndAddsNoCard(t *testing.T) {
 	a := withCardAccount(t)
 	home := cardHome(t)
 	down := map[string]string{a.Name: "err:exit status 69: claude not found"}
 	runSignin(t, home, signinNow, down)
-	if rows := cardRows(t, home, signinNow); len(rows) != 0 {
-		t.Fatalf("one failed read made a card: %+v", rows)
+	got := runSignin(t, home, signinNow.Add(5*time.Minute), down)
+	if len(got) != 1 || !strings.Contains(got[0], "UNREAD acme-max7") {
+		t.Fatalf("second failed read did not wake Crius: %q", got)
 	}
-	runSignin(t, home, signinNow.Add(5*time.Minute), down)
-	if rows := cardRows(t, home, signinNow); len(rows) != 1 || !strings.Contains(rows[0].Title, "acme-max7") {
-		t.Fatalf("second failed read: %+v", rows)
+	if rows := cardRows(t, home, signinNow); len(rows) != 0 {
+		t.Fatalf("a failed read put a card in the owner queue: %+v", rows)
 	}
 	SigninAlerts(Deps{Home: home, Now: signinNow, Login: logins(nil), Signin: reads(t, map[string]string{a.Name: "ended.json"}), Spool: spools(t, nil)})
-	if rows := cardRows(t, home, signinNow); len(rows) != 1 {
+	if rows := cardRows(t, home, signinNow); len(rows) != 0 {
 		t.Fatalf("the dry run changed the queue: %+v", rows)
+	}
+}
+
+// review 2 of 43fa5bb9: failed reads (a box off at night) between two WARN runs never make the owner's answered WARN
+// card come back.
+func TestSigninUnreadKeepsTheOwnersAnswer(t *testing.T) {
+	a := withCardAccount(t)
+	home := cardHome(t)
+	soon := map[string]string{a.Name: "ends-soon.json"}
+	runSignin(t, home, signinNow, soon)
+	rows := cardRows(t, home, signinNow)
+	if len(rows) != 1 {
+		t.Fatal(rows)
+	}
+	if err := ownerqueue.Answer(home, signinNow, rows[0].ID, "done", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	down := map[string]string{a.Name: "err:ssh: no route to host"}
+	runSignin(t, home, signinNow.Add(5*time.Minute), down)
+	runSignin(t, home, signinNow.Add(10*time.Minute), down)
+	runSignin(t, home, signinNow.Add(15*time.Minute), soon)
+	if rows := cardRows(t, home, signinNow); len(rows) != 1 || rows[0].State != ownerqueue.Answered {
+		t.Fatalf("after failed reads the answered WARN card came back: %+v", rows)
+	}
+}
+
+// Account names where one starts with the other ("acme-max", "acme-max3") never touch each other's card.
+func TestSigninCardOfANamePrefixIsItsOwn(t *testing.T) {
+	old := Accounts
+	Accounts = append(append([]Account{}, old...), Account{"acme-max", "", "~/.claude-acme-max"}, Account{"acme-max3", "", "~/.claude-acme-max3"})
+	t.Cleanup(func() { Accounts = old })
+	for _, c := range []struct{ warn, ok string }{{"acme-max3", "acme-max"}, {"acme-max", "acme-max3"}} {
+		home := cardHome(t)
+		by := map[string]string{c.warn: "ends-soon.json"}
+		runSignin(t, home, signinNow, by)
+		runSignin(t, home, signinNow.Add(5*time.Minute), by)
+		rows := cardRows(t, home, signinNow)
+		if len(rows) != 1 || rows[0].State != ownerqueue.Open || !strings.HasPrefix(rows[0].Title, "Renew the "+c.warn+" sign-in before") {
+			t.Fatalf("%s WARN, %s OK: %+v", c.warn, c.ok, rows)
+		}
 	}
 }
 
