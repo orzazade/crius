@@ -108,16 +108,19 @@ func betRecords(r wakewatch.BetRead) int { return len(r.Goals) + 1 + len(r.Repos
 // betScript is the sh script a box runs for a BetRead. It prints one line per part, in order: "goal <text>", "bus <the
 // senders' newest 50 lines>", "repo <newest commit, unix seconds, or nothing>", each text in base64, then "end". A part
 // it cannot read prints "err <what, in base64>" in its place. The bus lines are picked on the box (the third word, the
-// sender, is one asked for): a whole live log over ssh every 5 min would be megabytes.
+// sender, is one asked for), and only lines stamped at or before Until (a -now replay must not lose its lines behind
+// newer ones): a whole live log over ssh every 5 min would be megabytes. A stamp ending in Z is compared in UTC, the
+// others in the Mac's time zone, which the boxes share.
 func betScript(r wakewatch.BetRead) string {
 	var b strings.Builder
 	b.WriteString(`b64() { base64 | tr -d '\n'; }; say() { printf '%s %s\n' "$1" "$(printf '%s' "$2" | b64)"; }` + "\n")
 	for _, g := range r.Goals {
 		fmt.Fprintf(&b, "f=%s; if t=$(cat -- \"$f\" 2>&1); then say goal \"$t\"; else say err \"$t\"; fi\n", boxPath(g))
 	}
-	fmt.Fprintf(&b, "f=%s; if [ -f \"$f\" ] && [ -r \"$f\" ] && t=$(awk -v w=%s 'BEGIN { n = split(w, a, \" \"); for (i = 1; i <= n; i++) k[a[i]] = 1 } (tolower($3) in k)' \"$f\"); "+
+	fmt.Fprintf(&b, "f=%s; if [ -f \"$f\" ] && [ -r \"$f\" ] && t=$(awk -v w=%s -v u=%s -v uz=%s 'BEGIN { n = split(w, a, \" \"); for (i = 1; i <= n; i++) k[a[i]] = 1 } "+
+		"(tolower($3) in k) && ($1 ~ /Z$/ ? substr($1, 1, 16) <= uz : $1 <= u)' \"$f\"); "+
 		"then say bus \"$(printf '%%s\\n' \"$t\" | tail -n 50)\"; else say err \"$f: $(ls -l -- \"$f\" 2>&1)\"; fi\n",
-		boxPath(r.Bus), sq(strings.Join(r.Senders, " ")))
+		boxPath(r.Bus), sq(strings.Join(r.Senders, " ")), sq(r.Until.In(time.Local).Format("2006-01-02T15:04")), sq(r.Until.UTC().Format("2006-01-02T15:04")))
 	for _, repo := range r.Repos {
 		fmt.Fprintf(&b, "r=%s; if top=$(git -C \"$r\" rev-parse --show-toplevel 2>&1); then "+
 			"if [ \"$(cd \"$r\" && pwd -P)\" = \"$(cd \"$top\" && pwd -P)\" ]; then "+

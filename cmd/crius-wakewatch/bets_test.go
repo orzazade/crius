@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -126,6 +127,16 @@ func TestTheBoxScriptReadsGoalBusAndCommit(t *testing.T) {
 	r.Until = when.Add(-time.Hour)
 	if got, err := run(r); err != nil || !got.Commit.IsZero() {
 		t.Errorf("a commit after Until counts: %s, %v", got.Commit, err)
+	}
+	// review P2: a replay (-now) keeps the newest lines up to Until, not today's newest: 60 later lines must not hide 12:01
+	late := "2026-12-10T12:01 DONE acme-hunt:lead -> crius:lead — first\n"
+	for i := 0; i < 60; i++ {
+		late += fmt.Sprintf("2026-12-11T10:%02d INFO acme-hunt:lead -> crius:lead — later %d\n", i, i)
+	}
+	testutil.Write(t, bus, late)
+	r.Until = time.Date(2026, 12, 10, 12, 30, 0, 0, time.Local)
+	if got, err := run(r); err != nil || !strings.Contains(string(got.Bus), "— first") || strings.Contains(string(got.Bus), "later") {
+		t.Errorf("replay at 12:30 must keep the 12:01 line and no later one, got %q, %v", got.Bus, err)
 	}
 	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o755); err != nil {
 		t.Fatal(err)
