@@ -56,15 +56,16 @@ type fake struct {
 	tabErr    error
 	threads   map[string]T3Thread // T3 Code thread id -> what t3 thread show says of it
 	threadErr error
-	remoteErr map[string]error                  // machine -> the error every read of a thread there gives
-	boxProcs  map[string][]Proc                 // machine -> its process list (RemoteProcs)
-	boxErr    map[string]error                  // machine -> the error a read of its process list gives
-	read      []string                          // every thread id read
-	signin    func(Account) ([]byte, error)     // claude auth status of each account; nil: each signed in until 2099
-	login     func(Account) (string, error)     // the login of each account; nil: each on login aaaaaaaaaaaa
-	spool     func(host string) ([]byte, error) // quota spool of each machine; nil: the Mac's shows that login at 10%, measured now
-	commits   map[string][]time.Time            // repo -> when each of its commits was made (LastCommit)
-	commitErr map[string]error                  // repo -> the error a read of it gives
+	remoteErr map[string]error                               // machine -> the error every read of a thread there gives
+	boxProcs  map[string][]Proc                              // machine -> its process list (RemoteProcs)
+	boxErr    map[string]error                               // machine -> the error a read of its process list gives
+	read      []string                                       // every thread id read
+	signin    func(Account) ([]byte, error)                  // claude auth status of each account; nil: each signed in until 2099
+	login     func(Account) (string, error)                  // the login of each account; nil: each on login aaaaaaaaaaaa
+	spool     func(host string) ([]byte, error)              // quota spool of each machine; nil: the Mac's shows that login at 10%, measured now
+	commits   map[string][]time.Time                         // repo -> when each of its commits was made (LastCommit)
+	commitErr map[string]error                               // repo -> the error a read of it gives
+	remoteBet func(host string, r BetRead) (BetFound, error) // what a box gives for a bet (BetRemote); nil: an error
 }
 
 func (f *fake) deps(home string, now time.Time) Deps {
@@ -165,6 +166,12 @@ func (f *fake) deps(home string, now time.Time) Deps {
 				}
 			}
 			return last, f.commitErr[repo]
+		},
+		BetRemote: func(host string, r BetRead) (BetFound, error) {
+			if f.remoteBet == nil {
+				return BetFound{}, fmt.Errorf("no box in this test")
+			}
+			return f.remoteBet(host, r)
 		},
 		Typed: func(surface string) (bool, error) { return f.typed[surface], f.typedErr },
 		Resources: func() (float64, float64, error) {

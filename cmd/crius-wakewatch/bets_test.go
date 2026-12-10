@@ -2,12 +2,14 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/orzazade/crius/internal/testutil"
+	"github.com/orzazade/crius/internal/wakewatch"
 )
 
 // lastCommit counts a commit on any local branch up to the time given, and refuses a folder that is not the top of its
@@ -77,5 +79,82 @@ func TestLastCommitGivesUpOnAGitThatHangs(t *testing.T) {
 	}
 	if took := time.Since(start); took > 10*time.Second {
 		t.Fatalf("took %s", took)
+	}
+}
+
+// The box script, run here by sh on made-up files: it gives each GOAL's text, only the lines of the senders asked for
+// (a line from anyone else, even one that names the lead, is left out), and the newest commit up to Until. A part it
+// cannot read, or output cut short, is an error naming it: never an empty, quiet result.
+func TestTheBoxScriptReadsGoalBusAndCommit(t *testing.T) {
+	root, _ := testutil.Temp(t)
+	repo := testutil.GitRepo(t, filepath.Join(root, "repo"))
+	when := time.Date(2026, 12, 10, 13, 54, 41, 0, time.Local)
+	t.Setenv("GIT_COMMITTER_DATE", when.Format(time.RFC3339))
+	t.Setenv("GIT_AUTHOR_DATE", when.Format(time.RFC3339))
+	testutil.Write(t, filepath.Join(repo, "a"), "a")
+	testutil.CommitAll(t, repo)
+	goalPath := filepath.Join(root, "it's STATUS.md") // a quote in a path must not break the script
+	goalText := "# hunt\n\n## GOAL (2026-12-06 02:24)\nGoal: x\n- [ ] W1\n"
+	testutil.Write(t, goalPath, goalText)
+	bus := filepath.Join(root, "hunt.log")
+	testutil.Write(t, bus, "2026-12-10T12:00 INFO crius:lead -> acme-hunt:lead — lead, go\n"+
+		"2026-12-10T12:01 DONE acme-hunt:lead -> crius:lead — first\n"+
+		"2026-12-10T12:02 INFO LEAD -> crius:lead — short name\n"+
+		"2026-12-10T12:03 INFO acme-hunt:qa -> crius:lead — not the lead\n")
+	r := wakewatch.BetRead{Goals: []string{goalPath}, Bus: bus, Senders: []string{"acme-hunt:lead", "lead"}, Repos: []string{repo},
+		Until: when.Add(time.Hour)}
+	run := func(r wakewatch.BetRead) (wakewatch.BetFound, error) {
+		out, err := exec.Command("sh", "-c", betScript(r)).Output()
+		if err != nil {
+			t.Fatalf("script: %v", err)
+		}
+		return parseBetOut(out, r)
+	}
+	got, err := run(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Goals[goalPath] != strings.TrimSuffix(goalText, "\n") && got.Goals[goalPath] != goalText {
+		t.Errorf("goal text: %q", got.Goals[goalPath])
+	}
+	if want := "2026-12-10T12:01 DONE acme-hunt:lead -> crius:lead — first\n2026-12-10T12:02 INFO LEAD -> crius:lead — short name\n"; string(got.Bus) != want {
+		t.Errorf("bus lines: %q, want %q", got.Bus, want)
+	}
+	if !got.Commit.Equal(when) {
+		t.Errorf("commit %s, want %s", got.Commit, when)
+	}
+	r.Until = when.Add(-time.Hour)
+	if got, err := run(r); err != nil || !got.Commit.IsZero() {
+		t.Errorf("a commit after Until counts: %s, %v", got.Commit, err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.Until = when.Add(time.Hour)
+	for name, c := range map[string]struct {
+		change func(*wakewatch.BetRead)
+		want   string
+	}{
+		"goal gone": {func(r *wakewatch.BetRead) { r.Goals = []string{filepath.Join(root, "none.md")} }, "none.md"},
+		"bus gone":  {func(r *wakewatch.BetRead) { r.Bus = filepath.Join(root, "none.log") }, "none.log"},
+		"no repo":   {func(r *wakewatch.BetRead) { r.Repos = []string{filepath.Join(root, "nowhere")} }, "nowhere"},
+		"not top":   {func(r *wakewatch.BetRead) { r.Repos = []string{filepath.Join(repo, "sub")} }, "not the top of a git repo"},
+	} {
+		rr := r
+		c.change(&rr)
+		if _, err := run(rr); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: want an error naming %q, got %v", name, c.want, err)
+		}
+	}
+	out, err := exec.Command("sh", "-c", betScript(r)).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(string(out), "\nend\n") {
+		t.Fatalf("no end line: %q", out)
+	}
+	cut := out[:len(out)-len("end\n")]
+	if _, err := parseBetOut(cut, r); err == nil || !strings.Contains(err.Error(), "cut short") {
+		t.Errorf("output with no end line must be an error, got %v", err)
 	}
 }

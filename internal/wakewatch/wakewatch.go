@@ -136,6 +136,9 @@ type Deps struct {
 	// LastCommit gives when repo's newest commit on a local branch was made, at or before until; zero when it has none
 	// (bets.go).
 	LastCommit func(repo string, until time.Time) (time.Time, error)
+	// BetRemote reads, in one call to a box of Remotes, what the bet check needs of a bet whose live bus is there
+	// (bets.go).
+	BetRemote func(host string, r BetRead) (BetFound, error)
 }
 
 // ErrTabGone marks a Restore of a surface id cmux has no tab for (it answers not_found): the tab was closed, so it keeps
@@ -1488,12 +1491,17 @@ func busLines(home, who string) (lines [][]string, found bool, err error) {
 	} else if err != nil {
 		return nil, false, err
 	}
+	return parseBusLines(b), true, nil
+}
+
+// parseBusLines gives the parsed whole lines of a bus log's text, each with its text after the header as its last field.
+func parseBusLines(b []byte) (lines [][]string) {
 	for _, line := range strings.Split(string(b[:bytes.LastIndexByte(b, '\n')+1]), "\n") {
 		if m := lineRe.FindStringSubmatch(line); m != nil {
 			lines = append(lines, append(m, line[len(m[0]):]))
 		}
 	}
-	return lines, true, nil
+	return lines
 }
 
 // asks reports whether a screen waits on someone: its newest status emoji is ❓, or a dialog offers numbered options.

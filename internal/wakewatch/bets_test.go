@@ -301,3 +301,98 @@ func TestABetWhoseBusIsOnAnotherBoxIsNotJudged(t *testing.T) {
 		t.Fatalf("want one line saying acme-hunt's bus is on another box, got: %q", f.sent)
 	}
 }
+
+// A bet whose live bus is on a box (bets.projects names it, "@box") is judged from that box: its GOAL, its lead's own
+// lines on the live bus and its repos there, all read in one call (BetRemote). The Mac's copy of its bus and GOAL is not
+// used: here it is a stale copy that would say "active" (or a false stall) forever.
+func TestABetOnABoxIsJudgedFromTheBox(t *testing.T) {
+	home := betHome(t, "acme-hunt", "", openMilestones, "acme-hunt  @legion  ~/work/hunt  # live on the Legion\n")
+	testutil.Write(t, filepath.Join(home, "projects.toml"), "[projects.acme-hunt]\nleads = { lead = \"~/.crius/state/acme-hunt/STATUS.md\" }\nrepos = []\n")
+	testutil.Write(t, filepath.Join(home, "bus", "acme-hunt.log"), "2099-01-01T00:00 INFO acme-hunt:lead -> crius:lead — stale copy\n")
+	testutil.Write(t, filepath.Join(home, "bus", "acme-hunt.log.remote"), "use ~/bin/bus-post-legion (live log is on the Legion)\n")
+	goalText, err := os.ReadFile(filepath.Join(home, "acme-hunt-STATUS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(home, "acme-hunt-STATUS.md")) // the GOAL lives on the box only
+	var asked []BetRead
+	commit := time.Date(2026, 12, 10, 13, 54, 41, 0, time.Local)
+	f := &fake{remoteBet: func(host string, r BetRead) (BetFound, error) {
+		if host != "legion" {
+			return BetFound{}, fmt.Errorf("asked %s", host)
+		}
+		asked = append(asked, r)
+		var c time.Time
+		if !commit.After(r.Until) {
+			c = commit
+		}
+		return BetFound{Goals: map[string]string{"~/.crius/state/acme-hunt/STATUS.md": string(goalText)}, Bus: []byte(huntBus), Commit: c}, nil
+	}}
+	day := func(h, m int) time.Time { return time.Date(2026, 12, 10, h, m, 0, 0, time.Local) }
+	runBets(t, home, f, day(15, 54))
+	if got := stallLines(f.sent, "acme-hunt:lead"); len(got) != 0 {
+		t.Fatalf("flagged before 2 h of silence on the box: %q", got)
+	}
+	runBets(t, home, f, day(15, 55))
+	got := stallLines(f.sent, "acme-hunt:lead")
+	if len(got) != 1 || !strings.Contains(got[0], "W3-1 (short new perps from day 2) FAIL") {
+		t.Fatalf("want one stall line quoting the lead's last line on the box's bus, got %q; sent: %q", got, f.sent)
+	}
+	if len(asked) == 0 {
+		t.Fatal("the box was never asked")
+	}
+	r := asked[len(asked)-1]
+	if r.Bus != "~/.crius/bus/acme-hunt.log" || !slicesEqual(r.Goals, []string{"~/.crius/state/acme-hunt/STATUS.md"}) ||
+		!slicesEqual(r.Repos, []string{"~/work/hunt"}) || !slicesEqual(r.Senders, []string{"acme-hunt:lead", "lead"}) || !r.Until.Equal(day(15, 55)) {
+		t.Fatalf("asked the box for the wrong things: %+v", r)
+	}
+	for _, s := range f.sent {
+		if strings.Contains(s, "on another box") {
+			t.Fatalf("a bet named with its box must not be said as unjudged: %q", s)
+		}
+	}
+}
+
+func slicesEqual(a, b []string) bool {
+	return strings.Join(a, "\x00") == strings.Join(b, "\x00") && len(a) == len(b)
+}
+
+// A box that cannot be read (down, slow, a file gone there) is said once while it lasts, never judged as a stall.
+func TestABetOnABoxThatCannotBeReadIsSaidOnce(t *testing.T) {
+	home := betHome(t, "acme-hunt", "", openMilestones, "acme-hunt @thinkpad\n")
+	testutil.Write(t, filepath.Join(home, "projects.toml"), "[projects.acme-hunt]\nleads = { lead = \"~/.crius/state/acme-hunt/STATUS.md\" }\n")
+	f := &fake{remoteBet: func(host string, r BetRead) (BetFound, error) {
+		return BetFound{}, fmt.Errorf("ssh: connect to host 100.0.0.1 port 22: Operation timed out")
+	}}
+	at := time.Date(2026, 12, 10, 14, 0, 0, 0, time.Local)
+	for i := 0; i <= 30; i++ {
+		runBets(t, home, f, at.Add(time.Duration(5*i)*time.Minute))
+	}
+	n := 0
+	for _, s := range f.sent {
+		if strings.Contains(s, "stall") && strings.Contains(s, "thinkpad") && strings.Contains(s, "Operation timed out") {
+			n++
+		}
+	}
+	if n != 1 || len(stallLines(f.sent, "acme-hunt:lead")) != 0 {
+		t.Fatalf("want one line saying the ThinkPad could not be read and no stall, got: %q", f.sent)
+	}
+}
+
+// A box name the watch does not know is said, not skipped.
+func TestABetOnAnUnknownBoxIsSaid(t *testing.T) {
+	home := betHome(t, "acme-hunt", huntBus, openMilestones, "acme-hunt @nobox\n")
+	f := &fake{commits: huntCommits()}
+	at := time.Date(2026, 12, 10, 14, 0, 0, 0, time.Local)
+	runBets(t, home, f, at)
+	runBets(t, home, f, at.Add(5*time.Minute))
+	n := 0
+	for _, s := range f.sent {
+		if strings.Contains(s, "stall") && strings.Contains(s, `"nobox"`) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("want one line naming the unknown box nobox, got: %q", f.sent)
+	}
+}

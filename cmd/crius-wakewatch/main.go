@@ -190,7 +190,7 @@ func main() {
 		}, Restore: restore, Waiters: waiters, Typed: outbox.Typed, Procs: procs,
 		SendTab: func(title, text string) error { return outbox.Send(store.Home(), title, text) }, Boot: bootTime, Claudes: claudes,
 		Thread: thread, RemoteThread: remoteThread, RemoteProcs: remoteProcs, Signin: signinStatus, Login: loginOf, Spool: spool,
-		LastCommit: lastCommit})
+		LastCommit: lastCommit, BetRemote: betRemote})
 	// the provider-error sweep runs every 5 min with the rest (night 11-16: it was a Crius model turn on a cron)
 	if _, perr := wakewatch.ProviderErrors(providerDeps(time.Now())); perr != nil {
 		err = errors.Join(err, fmt.Errorf("provider-error sweep: %w", perr))

@@ -22,11 +22,14 @@ const stallAfter = 2 * time.Hour
 
 // BetsFile is the list of the bet projects: one project (its bus name) per line, # starts a comment. Paths after the
 // name are more repos whose commits count for it, beside the repos= of its projects.toml entry ("~/" is the home
-// folder). A missing file is said; a file that names no project watches none.
+// folder). "@box" (a machine of Remotes) says the bet's live bus is on that box: its GOAL, bus and the repos named are
+// then read there, and its repos= are not counted (they are Mac paths). A missing file is said; a file that names no
+// project watches none.
 func BetsFile(home string) string { return filepath.Join(home, "state", "bets.projects") }
 
 type bet struct {
 	project string
+	host    string // the box of Remotes that holds its live bus ("@legion" in the list); "" on the Mac
 	repos   []string
 }
 
@@ -45,7 +48,19 @@ func readBets(home string) ([]bet, error) {
 		}
 		bt := bet{project: strings.ToLower(f[0])}
 		for _, r := range f[1:] {
-			bt.repos = append(bt.repos, expandHome(r))
+			if h, ok := strings.CutPrefix(r, "@"); ok {
+				if bt.host != "" {
+					return nil, fmt.Errorf("bet %s names two boxes (@%s, @%s)", bt.project, bt.host, h)
+				}
+				bt.host = strings.ToLower(h)
+			} else {
+				bt.repos = append(bt.repos, r)
+			}
+		}
+		if bt.host == "" { // on a box, a repo's "~/" is the box's home: it stays as written
+			for i, r := range bt.repos {
+				bt.repos[i] = expandHome(r)
+			}
 		}
 		out = append(out, bt)
 	}
@@ -58,6 +73,23 @@ func expandHome(p string) string {
 		return filepath.Join(h, rest)
 	}
 	return p
+}
+
+// BetRead is what the bet check asks a box for, about one bet whose live bus is there. Paths are as on the box: "~/" is
+// its home folder.
+type BetRead struct {
+	Goals   []string  // the GOAL files of the bet's leads
+	Bus     string    // the bet's live bus log
+	Senders []string  // the names (lower case) whose bus lines are wanted: each lead's full bus name and its short one
+	Repos   []string  // repos whose newest commit counts
+	Until   time.Time // commits after it are not counted
+}
+
+// BetFound is what a box gave for a BetRead. Any part it could not read is the call's error instead.
+type BetFound struct {
+	Goals  map[string]string // GOAL path (as asked) -> its text
+	Bus    []byte            // the newest bus lines of the senders asked for, whole lines, oldest first
+	Commit time.Time         // the newest commit in the repos at or before Until; zero when none
 }
 
 // betLook is one look at every bet: the alerts, and one row per bet lead saying what was found (BetsDry).
@@ -111,39 +143,51 @@ func betStalls(d Deps, typed map[string]time.Time, park parked) betLook {
 			lk.rows = append(lk.rows, p+": parked")
 			continue
 		}
-		// A bus whose live log is on another machine: the Mac's log is a stale copy (store.RemoteCopy), and no cheap read of
-		// the live one exists (the wrappers its marker names only post, over ssh). Its old lines would be a false stall.
-		log := filepath.Join(d.Home, "bus", p+".log")
-		use, remote, err := store.RemoteCopy(log)
-		if err != nil {
-			unread(key, "the remote-copy marker of bet "+p+" ("+log+".remote): "+err.Error())
-			continue
-		}
-		if remote {
-			unread(key, "bet "+p+": its live bus is on another box ("+p+".log.remote: "+use+"), so this Mac cannot judge it")
-			continue
-		}
-		lines, found, err := busLines(d.Home, p+":")
-		if err == nil && !found {
-			err = os.ErrNotExist
-		}
-		if err != nil {
-			unread(key, "the bus of bet "+p+" ("+log+"): "+err.Error())
-			continue
-		}
+		var lines [][]string
 		var commit time.Time
-		var bad []string
-		for _, r := range slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(pc.Repos), bt.repos...)))) {
-			at, err := d.LastCommit(expandHome(r), d.Now)
-			if err != nil {
-				bad = append(bad, r+": "+err.Error())
-			} else if at.After(commit) {
-				commit = at
+		var readGoal func(f string) (*goal.Goal, error)
+		if bt.host != "" {
+			var err error
+			if lines, commit, readGoal, err = betOnBox(d, bt, pc.Leads); err != nil {
+				unread(key, "bet "+p+" on its box "+bt.host+": "+err.Error())
+				continue
 			}
-		}
-		if len(bad) > 0 {
-			unread(key, "the repo of bet "+p+", so a commit there is not known: "+strings.Join(bad, "; "))
-			continue
+		} else {
+			// A bus whose live log is on another machine: the Mac's log is a stale copy (store.RemoteCopy). Its old lines
+			// would be a false stall: the list must name the box ("@legion") so it is read there.
+			log := filepath.Join(d.Home, "bus", p+".log")
+			use, remote, err := store.RemoteCopy(log)
+			if err != nil {
+				unread(key, "the remote-copy marker of bet "+p+" ("+log+".remote): "+err.Error())
+				continue
+			}
+			if remote {
+				unread(key, "bet "+p+": its live bus is on another box ("+p+".log.remote: "+use+"), so this Mac cannot judge it; name the box in "+BetsFile(d.Home)+" (\"@legion\")")
+				continue
+			}
+			var found bool
+			lines, found, err = busLines(d.Home, p+":")
+			if err == nil && !found {
+				err = os.ErrNotExist
+			}
+			if err != nil {
+				unread(key, "the bus of bet "+p+" ("+log+"): "+err.Error())
+				continue
+			}
+			var bad []string
+			for _, r := range slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(pc.Repos), bt.repos...)))) {
+				at, err := d.LastCommit(expandHome(r), d.Now)
+				if err != nil {
+					bad = append(bad, r+": "+err.Error())
+				} else if at.After(commit) {
+					commit = at
+				}
+			}
+			if len(bad) > 0 {
+				unread(key, "the repo of bet "+p+", so a commit there is not known: "+strings.Join(bad, "; "))
+				continue
+			}
+			readGoal = func(f string) (*goal.Goal, error) { return goal.ReadGoal(expandHome(f)) }
 		}
 		for _, role := range slices.Sorted(maps.Keys(pc.Leads)) {
 			who := strings.ToLower(p + ":" + role)
@@ -156,7 +200,7 @@ func betStalls(d Deps, typed map[string]time.Time, park parked) betLook {
 				unread(key, "the GOAL of "+who+": its status file is a git object ("+f+"), which wakewatch does not read")
 				continue
 			}
-			g, err := goal.ReadGoal(expandHome(f))
+			g, err := readGoal(f)
 			if err != nil {
 				unread(key, "the GOAL of "+who+" ("+f+"): "+err.Error())
 				continue
@@ -240,4 +284,59 @@ func quietFor(d time.Duration) string {
 	}
 	m := int(d / time.Minute)
 	return fmt.Sprintf("%d h %d min", m/60, m%60)
+}
+
+// betOnBox reads a bet whose live bus is on a box of Remotes, in one BetRemote call: its leads' own lines on that bus,
+// the newest commit in the repos the list names (paths on the box), and a reader of its leads' GOAL files as they are
+// there. A GOAL path of projects.toml under the Mac's home folder is taken as the same path under the box's home (each
+// box keeps ~/.crius like the Mac).
+func betOnBox(d Deps, bt bet, leads map[string]string) ([][]string, time.Time, func(string) (*goal.Goal, error), error) {
+	if _, ok := Remotes[bt.host]; !ok {
+		return nil, time.Time{}, nil, fmt.Errorf("%q is no box the watch knows (%s)", bt.host, strings.Join(slices.Sorted(maps.Keys(Remotes)), ", "))
+	}
+	macHome, _ := os.UserHomeDir()
+	onBox := func(f string) (string, error) {
+		if strings.HasPrefix(f, "~/") {
+			return f, nil
+		}
+		if rest, ok := strings.CutPrefix(f, macHome+"/"); ok && macHome != "" {
+			return "~/" + rest, nil
+		}
+		return "", fmt.Errorf("the GOAL file %s is not under the home folder, so where it is on the box is not known", f)
+	}
+	r := BetRead{Bus: "~/.crius/bus/" + bt.project + ".log", Repos: bt.repos, Until: d.Now}
+	for _, role := range slices.Sorted(maps.Keys(leads)) {
+		f := leads[role]
+		if strings.HasPrefix(f, "git:") {
+			continue // said per lead by the caller
+		}
+		g, err := onBox(f)
+		if err != nil {
+			return nil, time.Time{}, nil, err
+		}
+		r.Goals = append(r.Goals, g)
+		role = strings.ToLower(role)
+		r.Senders = append(r.Senders, bt.project+":"+role)
+		if !strings.Contains(role, ":") {
+			r.Senders = append(r.Senders, role)
+		}
+	}
+	r.Goals = slices.Compact(slices.Sorted(slices.Values(r.Goals)))
+	r.Senders = slices.Compact(r.Senders)
+	got, err := d.BetRemote(bt.host, r)
+	if err != nil {
+		return nil, time.Time{}, nil, err
+	}
+	readGoal := func(f string) (*goal.Goal, error) {
+		g, err := onBox(f)
+		if err != nil {
+			return nil, err
+		}
+		text, ok := got.Goals[g]
+		if !ok {
+			return nil, fmt.Errorf("the box gave no text for %s", g)
+		}
+		return goal.ParseGoal(text)
+	}
+	return parseBusLines(got.Bus), got.Commit, readGoal, nil
 }
