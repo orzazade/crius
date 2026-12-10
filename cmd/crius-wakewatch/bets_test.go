@@ -57,3 +57,25 @@ func TestLastCommitTakesTheRepoInAnotherCase(t *testing.T) {
 		t.Fatalf("got %s, %v", got, err)
 	}
 }
+
+// A git that does not answer makes the repo unread for that run, in gitWait, not a hung run.
+func TestLastCommitGivesUpOnAGitThatHangs(t *testing.T) {
+	root, _ := testutil.Temp(t)
+	bin := filepath.Join(root, "bin")
+	testutil.Write(t, filepath.Join(bin, "git"), "#!/bin/sh\nexec sleep 30\n")
+	if err := os.Chmod(filepath.Join(bin, "git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	old := gitWait
+	gitWait = 200 * time.Millisecond
+	t.Cleanup(func() { gitWait = old })
+	start := time.Now()
+	_, err := lastCommit(root, time.Now())
+	if err == nil || !strings.Contains(err.Error(), "no answer in 200ms") {
+		t.Fatalf("want a timeout error, got %v", err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("took %s", took)
+	}
+}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/orzazade/crius/internal/goal"
+	"github.com/orzazade/crius/internal/store"
 )
 
 // stallAfter is how long a bet's lead may go with no bus line of its own and no commit in its project's repos while its
@@ -110,12 +111,24 @@ func betStalls(d Deps, typed map[string]time.Time, park parked) betLook {
 			lk.rows = append(lk.rows, p+": parked")
 			continue
 		}
+		// A bus whose live log is on another machine: the Mac's log is a stale copy (store.RemoteCopy), and no cheap read of
+		// the live one exists (the wrappers its marker names only post, over ssh). Its old lines would be a false stall.
+		log := filepath.Join(d.Home, "bus", p+".log")
+		use, remote, err := store.RemoteCopy(log)
+		if err != nil {
+			unread(key, "the remote-copy marker of bet "+p+" ("+log+".remote): "+err.Error())
+			continue
+		}
+		if remote {
+			unread(key, "bet "+p+": its live bus is on another box ("+p+".log.remote: "+use+"), so this Mac cannot judge it")
+			continue
+		}
 		lines, found, err := busLines(d.Home, p+":")
 		if err == nil && !found {
 			err = os.ErrNotExist
 		}
 		if err != nil {
-			unread(key, "the bus of bet "+p+" ("+filepath.Join(d.Home, "bus", p+".log")+"): "+err.Error())
+			unread(key, "the bus of bet "+p+" ("+log+"): "+err.Error())
 			continue
 		}
 		var commit time.Time

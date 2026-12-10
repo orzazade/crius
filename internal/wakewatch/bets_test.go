@@ -278,3 +278,26 @@ func TestALineAfterTheAlarmMakesANewStallWithNoRunBetween(t *testing.T) {
 		t.Fatalf("want a second alarm for the stall after the 17:00 line, got %q", got)
 	}
 }
+
+// A bet whose live bus is on another machine (<p>.log.remote marks the Mac's log as a stale copy) is not judged from
+// that copy: its old lines would make a false stall. It is said once as unread.
+func TestABetWhoseBusIsOnAnotherBoxIsNotJudged(t *testing.T) {
+	home := betHome(t, "acme-hunt", huntBus, openMilestones, "acme-hunt\n")
+	testutil.Write(t, filepath.Join(home, "bus", "acme-hunt.log.remote"), "use ~/bin/bus-post-box (live log is on the Box)\n")
+	f := &fake{commits: huntCommits()}
+	for _, m := range []int{0, 5, 30, 300, 900} { // 900: past the 12 h window
+		runBets(t, home, f, time.Date(2026, 12, 11, 10, 0, 0, 0, time.Local).Add(time.Duration(m)*time.Minute))
+	}
+	if got := stallLines(f.sent, "acme-hunt:lead"); len(got) != 0 {
+		t.Fatalf("a stale copy of a bus on another box was judged: %q", got)
+	}
+	n := 0
+	for _, s := range f.sent {
+		if strings.Contains(s, "on another box") && strings.Contains(s, "acme-hunt.log.remote") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("want one line saying acme-hunt's bus is on another box, got: %q", f.sent)
+	}
+}

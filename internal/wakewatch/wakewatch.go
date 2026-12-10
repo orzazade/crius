@@ -259,8 +259,8 @@ func Run(d Deps) error {
 		// a dead role's line stays raised as long as the role is dead, so its key goes only when the alert does (review P2-1);
 		// so does a role's pair of live claudes
 		// and a builder's idle stretch, whose key builderSpell and knownBuilders end
-		// and a bet lead's stall, said once however long it lasts (bets.go)
-		if d.Now.Sub(at) > window+resend && !strings.HasPrefix(k, "dead:") && !strings.HasPrefix(k, "stall:") && !strings.HasPrefix(k, "twins:") && !strings.HasPrefix(k, builderKeys) {
+		// and a bet lead's stall or an unreadable bet, said once however long it lasts (bets.go)
+		if d.Now.Sub(at) > window+resend && !strings.HasPrefix(k, "dead:") && !strings.HasPrefix(k, "stall:") && !strings.HasPrefix(k, "bet-unread:") && k != "bets-failed" && !strings.HasPrefix(k, "twins:") && !strings.HasPrefix(k, builderKeys) {
 			delete(st.Typed, k)
 		}
 	}

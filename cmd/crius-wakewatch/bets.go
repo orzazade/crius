@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -48,7 +49,7 @@ func betsCmd(args []string, stdout, stderr io.Writer) int {
 // must be the top of its own git repo: git would otherwise read a repo above it (the home folder may be one), and a
 // commit there would hide a stall.
 func lastCommit(repo string, until time.Time) (time.Time, error) {
-	top, err := exec.Command("git", "-C", repo, "rev-parse", "--show-toplevel").CombinedOutput()
+	top, err := gitIn(repo, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return time.Time{}, fmt.Errorf("git -C %s rev-parse: %v: %s", repo, err, strings.TrimSpace(string(top)))
 	}
@@ -60,8 +61,7 @@ func lastCommit(repo string, until time.Time) (time.Time, error) {
 	if fi, err := os.Stat(got); err != nil || !os.SameFile(fi, want) { // the same folder, whatever case or link names it
 		return time.Time{}, fmt.Errorf("%s is not the top of a git repo (git finds %s)", repo, got)
 	}
-	out, err := exec.Command("git", "-C", repo, "log", "--branches", "-1", "--format=%ct",
-		"--until="+until.Format(time.RFC3339)).CombinedOutput()
+	out, err := gitIn(repo, "log", "--branches", "-1", "--format=%ct", "--until="+until.Format(time.RFC3339))
 	if err != nil {
 		return time.Time{}, fmt.Errorf("git -C %s log: %v: %s", repo, err, strings.TrimSpace(string(out)))
 	}
@@ -74,4 +74,20 @@ func lastCommit(repo string, until time.Time) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("git -C %s log: %q is no time", repo, s)
 	}
 	return time.Unix(sec, 0), nil
+}
+
+// gitWait is the most one git call of lastCommit may take: a repo on a hung disk must not stop the 5-min run.
+var gitWait = 20 * time.Second
+
+// gitIn runs git in repo, killed after gitWait; a call that runs out of time is an error that says so.
+func gitIn(repo string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), gitWait)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo}, args...)...)
+	cmd.WaitDelay = time.Second // a child that keeps the output open must not hold the run either
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		err = fmt.Errorf("no answer in %s: %w", gitWait, ctx.Err())
+	}
+	return out, err
 }
