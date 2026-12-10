@@ -86,13 +86,12 @@ EOF
 cat > "$tmp/bin/useradd" <<'EOF'
 #!/bin/bash
 . "$(dirname "$0")/_meta"
-u=${!#}; want="--create-home --home-dir /home/$u --shell /bin/bash --user-group --groups crius $u"
+u=${!#}; want="--create-home --home-dir /home/$u --shell /bin/bash --user-group $u"
 [ "$*" = "$want" ] || { echo "fake useradd: $*" >&2; exit 9; }
  id=$((2000 + $(wc -l < "$FAKE_DB/passwd")))
 echo "$u:x:$id:" >> "$FAKE_DB/group"
 echo "$u:x:$id:$id::/home/$u:/bin/bash" >> "$FAKE_DB/passwd"
 echo "$u:!:20000:0:99999:7:::" >> "$FAKE_DB/shadow"
-"$(dirname "$0")/usermod" -aG crius "$u"
 mkdir -p "$CRIUS_FENCE_ROOT/home/$u" && echo "$u:$u 750" > "$FAKE_DB/meta/$(k "$CRIUS_FENCE_ROOT/home/$u")"
 EOF
 cat > "$tmp/bin/usermod" <<'EOF'
@@ -176,16 +175,16 @@ out=$("$tool" apply crius-next --crius-t3 "$t3" 2>&1); rc=$?
 [ $rc = 0 ] && [[ $out == *"OK fence for team crius-next"* ]] && [[ $out != *MISSING* ]] && ok "apply then check passes" || bad "apply rc=$rc" "$out"
 s=$R/srv/crius
 got="$(m "$s") | $(m "$s/results") | $(m "$s/results/crius-next") | $(m "$s/results/crius-next/.started") | $(m "$s/logins/crius-next") | $(m "$s/worktrees/crius-next")"
-want="root:crius 750 | root:crius 750 | t-crius-next:crius 2770 | t-crius-next:crius 2770 | t-crius-next:t-crius-next 700 | t-crius-next:t-crius-next 700"
+want="root:crius 751 | root:crius 751 | t-crius-next:crius 2770 | t-crius-next:crius 2770 | t-crius-next:t-crius-next 700 | t-crius-next:t-crius-next 700"
 [ "$got" = "$want" ] && ok "folders have the right owners and modes" || bad "folders" "$got"
 [ "$(cat "$R/etc/sudoers.d/91-crius-crius-next")" = "$line" ] && [ "$(m "$R/etc/sudoers.d/91-crius-crius-next")" = "root:root 440" ] \
   && ok "sudoers file holds exactly the one line, root:root 440" || bad "sudoers" "$(cat "$R/etc/sudoers.d/91-crius-crius-next" 2>&1)"
 cmp -s "$t3" "$R/usr/local/bin/crius-t3" && [ "$(m "$R/usr/local/bin/crius-t3")" = "root:root 755" ] && ok "crius-t3 installed root:root 755" || bad "crius-t3" "$(m "$R/usr/local/bin/crius-t3")"
-[ "$(id -nG t-crius-next)" = "t-crius-next crius" ] && /usr/bin/grep -q '^t-crius-next:!:' "$DB/shadow" \
+[ "$(id -nG t-crius-next)" = "t-crius-next" ] && /usr/bin/grep -q '^t-crius-next:!:' "$DB/shadow" \
   && /usr/bin/grep -q '^t-crius-next:x:[0-9]*:[0-9]*::/home/t-crius-next:/bin/bash$' "$DB/passwd" \
-  && ok "user: own group plus crius, no password, home and bash" || bad "user" "$(id -nG t-crius-next) $(/usr/bin/grep t-crius-next "$DB/passwd")"
-[ "$(/usr/bin/grep '^crius:' "$DB/group")" = "crius:x:1000:t-crius-next" ] && /usr/bin/grep -q '^sudo:x:27:crius$' "$DB/group" \
-  && /usr/bin/grep -q '^docker:x:111:crius$' "$DB/group" && ok "group crius reused, sudo and docker untouched" || bad "groups" "$(cat "$DB/group")"
+  && ok "user: only its own group, no password, home and bash" || bad "user" "$(id -nG t-crius-next) $(/usr/bin/grep t-crius-next "$DB/passwd")"
+[ "$(/usr/bin/grep '^crius:' "$DB/group")" = "crius:x:1000:" ] && /usr/bin/grep -q '^sudo:x:27:crius$' "$DB/group" \
+  && /usr/bin/grep -q '^docker:x:111:crius$' "$DB/group" && ok "groups crius, sudo and docker untouched" || bad "groups" "$(cat "$DB/group")"
 
 # 5: a second apply changes nothing
 out=$("$tool" apply crius-next --crius-t3 "$t3" 2>&1); rc=$?
@@ -217,7 +216,7 @@ out=$("$tool" undo crius-next 2>&1); rc=$?
 [ ! -e "$s/results/crius-next" ] && [ ! -e "$s/logins/crius-next" ] && [ ! -e "$s/worktrees/crius-next" ] && [ ! -e "$R/home/t-crius-next" ] \
   && ! /usr/bin/grep -q t-crius-next "$DB/passwd" "$DB/group" "$DB/shadow" && ok "undo removes the team's folders, user, group and home" || bad "undo leftovers" "$(ls -R "$s")"
 out=$("$tool" check other 2>&1); rc=$?
-[ $rc = 0 ] && [ -e "$R/etc/sudoers.d/90-crius" ] && [ "$(/usr/bin/grep '^crius:' "$DB/group")" = "crius:x:1000:t-other" ] && ok "the other team, 90-crius and group crius are untouched" || bad "other rc=$rc" "$out"
+[ $rc = 0 ] && [ -e "$R/etc/sudoers.d/90-crius" ] && [ "$(/usr/bin/grep '^crius:' "$DB/group")" = "crius:x:1000:" ] && ok "the other team, 90-crius and group crius are untouched" || bad "other rc=$rc" "$out"
 
 # 9: undo refuses a non-empty worktrees/<team> (and removes nothing) until --force
 mkdir -p "$s/worktrees/other/repo"
@@ -244,24 +243,38 @@ out=$("$tool" undo crius-next 2>&1); rc=$?
 [ $rc = 0 ] && [ -e "$R/srv/crius/note" ] && [[ $out == *"kept    $R/srv/crius (not empty)"* ]] && ok "undo keeps a non-empty /srv/crius" || bad "srv rc=$rc" "$out"
 
 # 13: an existing t-<team> of another shape is refused, never changed
-for c in "docker:in docker" "password:has a password" "shell:shell is /bin/sh"; do
+for c in "docker:in docker" "crius:in crius" "password:has a password" "shell:shell is /bin/sh"; do
   reset
   echo "t-crius-next:x:1500:1500::/home/t-crius-next:/bin/bash" >> "$DB/passwd"; echo "t-crius-next:x:1500:" >> "$DB/group"
   echo "t-crius-next:!:1::::::" >> "$DB/shadow"
   case ${c%%:*} in
-  docker) usermod -aG docker t-crius-next; usermod -aG crius t-crius-next; want="groups are crius docker t-crius-next" ;;
-  password) usermod -aG crius t-crius-next; sed -i.b 's/^t-crius-next:!:/t-crius-next:$6$x:/' "$DB/shadow"; want="has a password" ;;
-  shell) usermod -aG crius t-crius-next; sed -i.b 's#^\(t-crius-next:.*\):/bin/bash$#\1:/bin/sh#' "$DB/passwd"; want="shell is /bin/sh" ;;
+  docker) usermod -aG docker t-crius-next; want="groups are t-crius-next docker, want only t-crius-next" ;;
+  crius) usermod -aG crius t-crius-next; want="groups are t-crius-next crius, want only t-crius-next" ;;
+  password) sed -i.b 's/^t-crius-next:!:/t-crius-next:$6$x:/' "$DB/shadow"; want="has a password" ;;
+  shell) sed -i.b 's#^\(t-crius-next:.*\):/bin/bash$#\1:/bin/sh#' "$DB/passwd"; want="shell is /bin/sh" ;;
   esac
   out=$("$tool" apply crius-next --crius-t3 "$t3" 2>&1); rc=$?
   [ $rc = 1 ] && [[ $out == *"exists with another shape"*"$want"* ]] && [ ! -e "$R/srv/crius" ] && ok "existing user refused: ${c#*:}" || bad "shape ${c%%:*} rc=$rc" "$out"
 done
-# an existing user that only lacks group crius gets it
+# 13b: undo refuses a t-<team> of another shape unless --force (it may not be one apply made)
+out=$("$tool" undo crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"is not the shape apply makes (shell is /bin/sh"* ]] && /usr/bin/grep -q '^t-crius-next:' "$DB/passwd" && ok "undo refuses a user of another shape" || bad "undo shape rc=$rc" "$out"
+out=$("$tool" undo crius-next --force 2>&1); rc=$?
+[ $rc = 0 ] && ! /usr/bin/grep -q '^t-crius-next:' "$DB/passwd" && ok "undo --force removes it" || bad "undo shape force rc=$rc" "$out"
+# an existing user of the right shape is reused
 reset
 echo "t-crius-next:x:1500:1500::/home/t-crius-next:/bin/bash" >> "$DB/passwd"; echo "t-crius-next:x:1500:" >> "$DB/group"; echo "t-crius-next:!:1::::::" >> "$DB/shadow"
 mkdir -p "$R/home/t-crius-next"; chown -- t-crius-next:t-crius-next "$R/home/t-crius-next"
 out=$("$tool" apply crius-next --crius-t3 "$t3" 2>&1); rc=$?
-[ $rc = 0 ] && [[ $out == *"added t-crius-next to group crius"* ]] && ok "existing user gets group crius" || bad "add crius rc=$rc" "$out"
+[ $rc = 0 ] && [[ $out == *"ok      user t-crius-next"* ]] && [[ $out != *"made    user"* ]] && ok "existing user of the right shape is reused" || bad "reuse rc=$rc" "$out"
+
+# 13c: root never changes .started while the team user runs something (it could swap it for a symlink)
+chmod -- 2750 "$R/srv/crius/results/crius-next/.started"
+out=$(FAKE_PROCS=t-crius-next "$tool" apply crius-next --crius-t3 "$t3" 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *".started needs a change, but t-crius-next has running processes"* ]] && [ "$(m "$R/srv/crius/results/crius-next/.started")" = "t-crius-next:crius 2750" ] \
+  && ok ".started is not changed while the team runs" || bad "started procs rc=$rc" "$out"
+out=$(FAKE_PROCS=t-crius-next "$tool" check crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"MISSING $R/srv/crius/results/crius-next/.started"* ]] && ok "check still reports it" || bad "started procs check rc=$rc" "$out"
 
 # 14: group crius missing -> apply refuses and never makes it
 reset; /usr/bin/grep -v '^crius:' "$DB/group" > "$DB/g" && mv "$DB/g" "$DB/group"

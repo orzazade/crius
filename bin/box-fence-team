@@ -2,11 +2,14 @@
 # box-fence-team apply|check|undo <team>: the Unix-user fence for one team on a Linux team box (Legion, ThinkPad),
 # fence step 2 of Crius next (ARCHITECTURE §5). Run it on the box as crius (passwordless sudo there).
 #   apply <team> --crius-t3 <file>
-#          makes, and only makes: the user t-<team> (own group, extra group crius, home /home/t-<team>, /bin/bash, no
-#          password, no sudo or docker); the folders under /srv/crius (see dirs below); /usr/local/bin/crius-t3
+#          makes, and only makes: the user t-<team> (only its own group, home /home/t-<team>, /bin/bash, no
+#          password); the folders under /srv/crius (see dirs below); /usr/local/bin/crius-t3
 #          (root:root 0755, copied from <file>); and /etc/sudoers.d/91-crius-<team> with one line that lets crius
 #          run crius-t3 as t-<team>. Every step is skipped when it is already in place, so apply can run again.
 #          The group crius must exist already (the crius user's group); apply never makes or changes it.
+#          The team user is NOT in group crius: crius's files are group-writable (umask 002) and crius has sudo, so
+#          that group would be a way to root, and it would open every team's results to every other team. The host
+#          reaches a team's results through the group crius on results/<team> (setgid, so new files keep it).
 #          Refuses an existing t-<team> that has another shape (other groups, a password, another home or shell).
 #   check <team>
 #          prints OK or MISSING for each item and exits 1 when any is missing. It also checks that sudo gives
@@ -14,8 +17,9 @@
 #   undo <team> [--force]
 #          removes what apply made for this team: the sudoers file, the team folders, the user and its group;
 #          crius-t3 only when no other 91-crius-* sudoers file is left; /srv/crius and its three parent folders
-#          only when empty. Refuses a non-empty worktrees/<team> without --force, and a team user with
-#          running processes. Never touches the crius user, its group, other teams, t3code or docker.
+#          only when empty. Refuses without --force: a non-empty worktrees/<team>, or a t-<team> of another shape
+#          than apply makes. Always refuses a team user with running processes. Never touches the crius user, its
+#          group, other teams, t3code or docker.
 # Not here: linger, a T3 server or unit for the team user, nftables, crius-kill, logins.
 # Tests: bin/test/box-fence-team/test-box-fence-team.sh (CRIUS_FENCE_ROOT puts every path under a temp dir there).
 set -euo pipefail
@@ -36,15 +40,16 @@ valid_team() {
 
 sudoers_line() { printf '%s ALL=(t-%s) NOPASSWD: /usr/local/bin/crius-t3\n' "$host" "$1"; }
 
-# dirs: "path owner group mode" for each folder, parents first. The three parents are not team folders: undo
-# removes them only when empty.
+# dirs: "path owner group mode" for each folder, parents first. The four parents are not team folders: undo
+# removes them only when empty. They are 751: team users are not in group crius but must pass through them to
+# their own folders; others cannot list them.
 dirs() {
   local u=t-$1
   printf '%s\n' \
-    "$srv root $host 750" \
-    "$srv/results root $host 750" \
-    "$srv/logins root $host 750" \
-    "$srv/worktrees root $host 750" \
+    "$srv root $host 751" \
+    "$srv/results root $host 751" \
+    "$srv/logins root $host 751" \
+    "$srv/worktrees root $host 751" \
     "$srv/results/$1 $u $host 2770" \
     "$srv/results/$1/.started $u $host 2770" \
     "$srv/logins/$1 $u $u 700" \
@@ -53,19 +58,15 @@ dirs() {
 
 meta() { sudo stat -c '%U:%G %a' -- "$1"; }   # "owner:group mode", mode as stat prints it (2770, 750)
 
-# user_shape: empty when t-<team> has the shape apply makes, else what differs. $2=lax accepts a missing crius group
-# (apply adds it).
+# user_shape: empty when t-<team> has the shape apply makes, else what differs.
 user_shape() {
-  local u=t-$1 pw home shell groups want sh
+  local u=t-$1 pw home shell groups sh
   pw=$(getent passwd "$u") || { echo "no user"; return 0; }
   IFS=: read -r _ _ _ _ _ home shell <<<"$pw"
-  groups=$(id -nG "$u" | tr ' ' '\n' | sort | tr '\n' ' ')
-  want=$(printf '%s\n' "$u" "$host" | sort | tr '\n' ' ')
+  groups=$(id -nG "$u")
   [ "$home" = "/home/$u" ] || echo "home is $home"
   [ "$shell" = /bin/bash ] || echo "shell is $shell"
-  if [ "$groups" != "$want" ]; then
-    [ "${2:-}" = lax ] && [ "$groups" = "$u " ] || echo "groups are ${groups% }, want ${want% }"
-  fi
+  [ "$groups" = "$u" ] || echo "groups are $groups, want only $u"
   sh=$(sudo getent shadow "$u") || { echo "shadow entry not readable"; return 0; }
   sh=$(cut -d: -f2 <<<"$sh")
   case $sh in '!'* | '*'*) ;; *) echo "has a password" ;; esac
@@ -80,18 +81,20 @@ check() {
   else item MISSING "group $host, with user $host in it"; fi
 
   s=$(user_shape "$team")
-  if [ -z "$s" ]; then item OK "user $u (groups $u $host, home /home/$u, /bin/bash, no password)"
+  if [ -z "$s" ]; then item OK "user $u (only group $u, home /home/$u, /bin/bash, no password)"
   else item MISSING "user $u: $(tr '\n' ';' <<<"$s" | sed 's/;$//; s/;/; /g')"; fi
-  home=/home/$u
+  home=/home/$u have=""
   if [ -z "$s" ] && have=$(meta "$root$home" 2>/dev/null) && [ "${have%% *}" = "$u:$u" ]; then
     item OK "home $home ($have)"
   else item MISSING "home $home owned by $u:$u (have ${have:-none})"; fi
 
   while read -r p o g m; do
+    have=""
     if have=$(meta "$p" 2>/dev/null) && [ "$have" = "$o:$g $m" ]; then item OK "$p ($have)"
     else item MISSING "$p $o:$g $m (have ${have:-none})"; fi
   done < <(dirs "$team")
 
+  have=""
   if [ -f "$bin" ] && [ ! -L "$bin" ] && have=$(meta "$bin") && [ "$have" = "root:root 755" ]; then
     item OK "$bin ($have)"
   else item MISSING "$bin root:root 755 (have ${have:-none})"; fi
@@ -104,6 +107,7 @@ check() {
   else item MISSING "$f root:root 440 with: $want"; fi
 
   # crius-t3 finds t3 through $HOME, so sudo must set it to the team user's home (Ubuntu's env_reset does).
+  have=""
   if [ -z "$s" ] && have=$(sudo -n -u "$u" -- /usr/bin/printenv HOME 2>/dev/null) && [ "$have" = "$home" ]; then
     item OK "sudo -u $u sets HOME=$home"
   else item MISSING "sudo -u $u sets HOME=$home (have ${have:-none})"; fi
@@ -121,21 +125,26 @@ apply() {
   id -nG "$host" | tr ' ' '\n' | /usr/bin/grep -qx "$host" || die "user $host is not in group $host"
 
   if getent passwd "$u" >/dev/null; then
-    s=$(user_shape "$team" lax)
+    s=$(user_shape "$team")
     [ -z "$s" ] || die "user $u exists with another shape, not changing it: $(tr '\n' ';' <<<"$s")"
-    if ! id -nG "$u" | tr ' ' '\n' | /usr/bin/grep -qx "$host"; then
-      sudo usermod -aG "$host" "$u"; echo "added $u to group $host"
-    else echo "ok      user $u"; fi
+    echo "ok      user $u"
   else
     getent group "$u" >/dev/null && die "group $u exists without user $u; not reusing it"
     # useradd sets no password (the shadow field is '!'); --user-group makes the own group t-<team>.
-    sudo useradd --create-home --home-dir "/home/$u" --shell /bin/bash --user-group --groups "$host" "$u"
+    sudo useradd --create-home --home-dir "/home/$u" --shell /bin/bash --user-group "$u"
     echo "made    user $u"
   fi
   s=$(user_shape "$team"); [ -z "$s" ] || die "user $u is not as made: $s"
 
   while read -r p o g m; do
     if [ -L "$p" ]; then die "$p is a symlink; not following it"; fi
+    # .started sits in a folder the team user owns, so a running team process could swap it for a symlink between
+    # the check above and root's chown/chmod. Root changes it only while the team user runs nothing. (The team user
+    # cannot fix it itself: Linux drops the setgid bit when a non-member of group crius chmods it.)
+    if [ "$p" = "$srv/results/$team/.started" ] && ! { [ -d "$p" ] && [ "$(meta "$p")" = "$o:$g $m" ]; } \
+       && sudo pgrep -u "$u" >/dev/null; then
+      die "$p needs a change, but $u has running processes that could swap it for a symlink; stop them first"
+    fi
     if [ ! -d "$p" ]; then sudo mkdir -- "$p"; echo "made    $p"; fi
     if [ "$(meta "$p")" != "$o:$g $m" ]; then
       sudo chown -- "$o:$g" "$p"
@@ -168,7 +177,10 @@ apply() {
 }
 
 undo() {
-  local team=$1 force=$2 u=t-$1 p o g m wt f left
+  local team=$1 force=$2 u=t-$1 p o g m wt f left s
+  if getent passwd "$u" >/dev/null && s=$(user_shape "$team") && [ -n "$s" ] && [ "$force" != 1 ]; then
+    die "refused: user $u is not the shape apply makes ($(tr '\n' ';' <<<"$s")); pass --force to remove it anyway"
+  fi
   wt=$srv/worktrees/$team
   if [ -d "$wt" ] && [ -n "$(sudo find "$wt" -mindepth 1 -maxdepth 1 -print -quit)" ] && [ "$force" != 1 ]; then
     die "refused: $wt is not empty (a team's worktrees); move them away or pass --force"
