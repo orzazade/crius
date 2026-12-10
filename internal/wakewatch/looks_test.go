@@ -90,6 +90,7 @@ var lookWords = regexp.MustCompile(`(?i)failed to (look|read)|could not (read|lo
 
 // notLooks are the alert kinds that say what a look found, or that a write failed: said on the run they are raised.
 var notLooks = map[string]string{
+	"stall":             "a bet lead with no bus line and no commit for 2 h (bets.go)",
 	"bus":               "a bus line that woke nobody",
 	"cmux-back":         "cmux is back, and its INFO or mark could not be written",
 	"cmux-closed":       "cmux is closed, and its ALERT could not be told (a post, a mark, or role files that do not read)",

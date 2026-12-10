@@ -63,6 +63,8 @@ type fake struct {
 	signin    func(Account) ([]byte, error)     // claude auth status of each account; nil: each signed in until 2099
 	login     func(Account) (string, error)     // the login of each account; nil: each on login aaaaaaaaaaaa
 	spool     func(host string) ([]byte, error) // quota spool of each machine; nil: the Mac's shows that login at 10%, measured now
+	commits   map[string][]time.Time            // repo -> when each of its commits was made (LastCommit)
+	commitErr map[string]error                  // repo -> the error a read of it gives
 }
 
 func (f *fake) deps(home string, now time.Time) Deps {
@@ -155,6 +157,15 @@ func (f *fake) deps(home string, now time.Time) Deps {
 			return []byte(fmt.Sprintf(`{"ts":%q,"kind":"change","login":"aaaaaaaaaaaa","rl":true,"seven_pct":10,"seven_reset":%d,"responded":true}`+"\n",
 				now.Add(-time.Minute).UTC().Format(time.RFC3339), now.Add(72*time.Hour).Unix())), nil
 		},
+		LastCommit: func(repo string, until time.Time) (time.Time, error) {
+			var last time.Time
+			for _, at := range f.commits[repo] {
+				if !at.After(until) && at.After(last) {
+					last = at
+				}
+			}
+			return last, f.commitErr[repo]
+		},
 		Typed: func(surface string) (bool, error) { return f.typed[surface], f.typedErr },
 		Resources: func() (float64, float64, error) {
 			if f.freeGB == 0 {
@@ -176,6 +187,7 @@ func setup(t *testing.T, buses map[string]string) string {
 	_, home := testutil.Temp(t)
 	os.MkdirAll(filepath.Join(home, "state"), 0o700)
 	testutil.Write(t, filepath.Join(home, "bus", "crius.log"), "")
+	testutil.Write(t, BetsFile(home), "# no bets\n") // a missing list is an alert (bets.go)
 	for name, text := range buses {
 		testutil.Write(t, filepath.Join(home, "bus", name), text)
 	}

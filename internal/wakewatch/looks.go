@@ -42,6 +42,8 @@ func (m *misses) counts() map[string]int { return m.next }
 // it was raised on lookMisses runs in a row; the rest of Run treats it as raised meanwhile (it keeps what a failed look
 // keeps, such as a dead role's typed line).
 var lookKinds = map[string]bool{
+	"bet-unread":         true, // a bet's list entry, bus, repo or GOAL (bets.go)
+	"bets-failed":        true,
 	"hooklog-failed":     true,
 	"load-failed":        true,
 	"looks-failed":       true,

@@ -133,6 +133,9 @@ type Deps struct {
 	Login func(a Account) (string, error)
 	// Spool gives one machine's statusline quota spool (quota.jsonl lines), nil when it keeps none (signin.go).
 	Spool func(host string) ([]byte, error)
+	// LastCommit gives when repo's newest commit on a local branch was made, at or before until; zero when it has none
+	// (bets.go).
+	LastCommit func(repo string, until time.Time) (time.Time, error)
 }
 
 // ErrTabGone marks a Restore of a surface id cmux has no tab for (it answers not_found): the tab was closed, so it keeps
@@ -256,7 +259,8 @@ func Run(d Deps) error {
 		// a dead role's line stays raised as long as the role is dead, so its key goes only when the alert does (review P2-1);
 		// so does a role's pair of live claudes
 		// and a builder's idle stretch, whose key builderSpell and knownBuilders end
-		if d.Now.Sub(at) > window+resend && !strings.HasPrefix(k, "dead:") && !strings.HasPrefix(k, "twins:") && !strings.HasPrefix(k, builderKeys) {
+		// and a bet lead's stall, said once however long it lasts (bets.go)
+		if d.Now.Sub(at) > window+resend && !strings.HasPrefix(k, "dead:") && !strings.HasPrefix(k, "stall:") && !strings.HasPrefix(k, "twins:") && !strings.HasPrefix(k, builderKeys) {
 			delete(st.Typed, k)
 		}
 	}
@@ -274,6 +278,7 @@ func Run(d Deps) error {
 		return err
 	}
 	alerts = append(alerts, oo...)
+	alerts = append(alerts, betStalls(d, st.Typed, park).alerts...)
 	ss, sesErr := d.Sessions()
 	alerts = append(alerts, paid(d, ss)...)
 	alerts = append(alerts, twins(d, &st, ss, sesErr)...)
@@ -353,7 +358,7 @@ func Run(d Deps) error {
 		if err != nil {
 			sendErr = err
 		}
-		if (strings.HasPrefix(a[0], "bus:") || strings.HasPrefix(a[0], "order:") || strings.HasPrefix(a[0], "folder:") || strings.HasPrefix(a[0], "restore:") || strings.HasPrefix(a[0], "handed:") || strings.HasPrefix(a[0], "dead:") || strings.HasPrefix(a[0], "waited:") || strings.HasPrefix(a[0], "t3idle:") || strings.HasPrefix(a[0], "prompt:") || strings.HasPrefix(a[0], "prompt-unread:") || strings.HasPrefix(a[0], "prompt-untold:") || strings.HasPrefix(a[0], "twins:")) && (err == nil || d.HandedOver != nil && d.HandedOver(err)) {
+		if (strings.HasPrefix(a[0], "bus:") || strings.HasPrefix(a[0], "order:") || strings.HasPrefix(a[0], "folder:") || strings.HasPrefix(a[0], "restore:") || strings.HasPrefix(a[0], "handed:") || strings.HasPrefix(a[0], "dead:") || strings.HasPrefix(a[0], "waited:") || strings.HasPrefix(a[0], "t3idle:") || strings.HasPrefix(a[0], "prompt:") || strings.HasPrefix(a[0], "prompt-unread:") || strings.HasPrefix(a[0], "prompt-untold:") || strings.HasPrefix(a[0], "twins:") || strings.HasPrefix(a[0], "stall:")) && (err == nil || d.HandedOver != nil && d.HandedOver(err)) {
 			st.Typed[a[0]] = d.Now
 		}
 		// Crius's waiter wakes on a bus line: a wake that cannot be typed goes there, so none is lost (S2, 10-22).
@@ -400,7 +405,7 @@ func Run(d Deps) error {
 		base := strings.TrimSuffix(k, ":typed")
 		kind, rest, _ := strings.Cut(base, ":")
 		id, _, _ := strings.Cut(rest, ":")
-		seen := kind == "folder" || kind == "twins" || kind == "restore" && !active["restore-unread"] || kind == "dead" && !active["roles-failed"] || kind == "handed" && !active[screensFailed] && !active["screen-failed:"+rest[:max(0, strings.LastIndex(rest, ":"))]]
+		seen := kind == "folder" || kind == "twins" || kind == "stall" && !active["bets-failed"] && !active["bet-unread:"+id] || kind == "restore" && !active["restore-unread"] || kind == "dead" && !active["roles-failed"] || kind == "handed" && !active[screensFailed] && !active["screen-failed:"+rest[:max(0, strings.LastIndex(rest, ":"))]]
 		if seen && !active[base] && !active[base+":typed"] && !hv.blind && !active["role-unread:"+id] {
 			delete(st.Typed, k)
 		}

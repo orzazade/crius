@@ -8,6 +8,7 @@
 // and, in the same look at each remote tmux tab, wakes Crius for a prompt open there 10 min;
 // "crius-wakewatch provider-errors [-fixtures DIR]" runs that sweep dry and prints what it saw and would do.
 // "crius-wakewatch t3-remote" runs the check of the T3 threads on other machines dry and prints what it read and would say.
+// "crius-wakewatch bets [-now YYYY-MM-DDTHH:MM]" runs the bet stall check (wakewatch.BetsDry) dry, as of now or that minute.
 package main
 
 import (
@@ -166,8 +167,11 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "bets" {
+		os.Exit(betsCmd(os.Args[2:], os.Stdout, os.Stderr)) // the bet stall check, dry (wakewatch.BetsDry)
+	}
 	if len(os.Args) > 1 {
-		fmt.Fprintln(os.Stderr, "usage: crius-wakewatch [after-boot | clicks | cmux-closed | flagged <surface> | gone <surface> | signin | provider-errors [-fixtures DIR] | restart <project:role> [brief… | --from-ready [--dry-run]] | waiting [project:role…] | t3-remote]")
+		fmt.Fprintln(os.Stderr, "usage: crius-wakewatch [after-boot | clicks | cmux-closed | flagged <surface> | gone <surface> | signin | provider-errors [-fixtures DIR] | restart <project:role> [brief… | --from-ready [--dry-run]] | waiting [project:role…] | t3-remote | bets [-now YYYY-MM-DDTHH:MM]]")
 		os.Exit(2)
 	}
 	// Messages held on an earlier run go first, so a new alert never jumps ahead of an older one.
@@ -185,7 +189,8 @@ func main() {
 			return sessionstate.List(filepath.Join(store.Home(), "sessions"))
 		}, Restore: restore, Waiters: waiters, Typed: outbox.Typed, Procs: procs,
 		SendTab: func(title, text string) error { return outbox.Send(store.Home(), title, text) }, Boot: bootTime, Claudes: claudes,
-		Thread: thread, RemoteThread: remoteThread, RemoteProcs: remoteProcs, Signin: signinStatus, Login: loginOf, Spool: spool})
+		Thread: thread, RemoteThread: remoteThread, RemoteProcs: remoteProcs, Signin: signinStatus, Login: loginOf, Spool: spool,
+		LastCommit: lastCommit})
 	// the provider-error sweep runs every 5 min with the rest (night 11-16: it was a Crius model turn on a cron)
 	if _, perr := wakewatch.ProviderErrors(providerDeps(time.Now())); perr != nil {
 		err = errors.Join(err, fmt.Errorf("provider-error sweep: %w", perr))

@@ -1,0 +1,237 @@
+package wakewatch
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/orzazade/crius/internal/goal"
+	"github.com/orzazade/crius/internal/testutil"
+)
+
+// The two real stalls these tests copy, with the teams renamed: a bet lead posted a DONE, its claude exited (no
+// session, nothing in a tab) and it stayed silent 4 h (12-10 13:54..18:02); another bet lead posted an INFO and stayed
+// silent nearly 3 days while other roles posted to it (12-06 22:14..12-09 19:33). Wakewatch said nothing: every check
+// it had looked at a live session, a tab or a line to Crius.
+
+const openMilestones = "- [x] W1 · 1a2b3c4\n- [x] W2 · 5d6e7f8\n- [~] W3 fresh edges\n- [ ] W4 paper run\n- [ ] W5 live\n"
+const doneMilestones = "- [x] W1 · 1a2b3c4\n- [x] W2 · 5d6e7f8\n"
+
+// betHome is a home with one project: its bus, its lead's GOAL block with these milestones, its repo /repos/<project>
+// in projects.toml, and the bet list.
+func betHome(t *testing.T, project, bus, milestones, bets string) string {
+	t.Helper()
+	home := setup(t, map[string]string{project + ".log": bus})
+	status := filepath.Join(home, project+"-STATUS.md")
+	testutil.Write(t, filepath.Join(home, "projects.toml"), fmt.Sprintf("[projects.%s]\nleads = { lead = %q }\nrepos = [%q]\n",
+		project, status, "/repos/"+project))
+	text := "# " + project + "\n\n## GOAL (2026-12-06 02:24)\nGoal: find an edge.\n" + milestones +
+		"Done: 40% (2 of 5 milestones)\nNext: wave 3\nNeeds owner: nothing\n"
+	if _, err := goal.ParseGoal(text); err != nil { // the fixture itself must be a readable GOAL block
+		t.Fatal(err)
+	}
+	testutil.Write(t, status, text)
+	testutil.Write(t, BetsFile(home), bets)
+	return home
+}
+
+// stallLines gives the lines sent that say who stalled.
+func stallLines(sent []string, who string) []string {
+	var out []string
+	for _, s := range sent {
+		if strings.Contains(s, who+" stalled") {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func runBets(t *testing.T, home string, f *fake, at time.Time) {
+	t.Helper()
+	if err := Run(f.deps(home, at)); err != nil {
+		t.Fatal(at, err)
+	}
+}
+
+// 12-10: a DONE, then the lead's claude exited; Crius's next line came 4 h later, after the owner noticed.
+const huntBus = "2026-12-10T12:31 DECISION crius:lead -> acme-hunt:lead — Context 396K: write your 1-page handoff into STATUS.md now\n" +
+	"2026-12-10T12:32 DONE acme-hunt:lead -> crius:lead — handoff ready (db06adb): STATUS.md 'Handoff' has the GOAL state\n" +
+	"2026-12-10T12:35 ACK acme-hunt:lead -> crius:lead — restarted on max1: bus waiter armed, 4 pods healthy\n" +
+	"2026-12-10T12:57 ALERT crius:ingest -> acme-hunt:lead — context 172K: write your 1-page handoff\n" +
+	"2026-12-10T13:48 DONE acme-hunt:lead -> crius:lead — wave 2 B (new small-account edges) done, none passes\n" +
+	"2026-12-10T13:48 DECISION crius:lead -> acme-hunt:lead — Owner said: \"don't wait, find +70%/yr\". Do not idle on the paper run\n" +
+	"2026-12-10T13:49 ACK acme-hunt:lead -> crius:lead — wave 3 started: research agent writes ranked fresh ideas into RESEARCH.md\n" +
+	"2026-12-10T13:54 DONE acme-hunt:lead -> crius:lead — wave 3 W3-1 (short new perps from day 2) FAIL: n=345, mean +0.6%, t 0.25\n"
+
+func huntCommits() map[string][]time.Time {
+	return map[string][]time.Time{"/repos/acme-hunt": {
+		time.Date(2026, 12, 10, 13, 53, 28, 0, time.Local),
+		time.Date(2026, 12, 10, 13, 54, 29, 0, time.Local),
+		time.Date(2026, 12, 10, 13, 54, 41, 0, time.Local)}}
+}
+
+func TestABetLeadWhoseClaudeExitedAfterADoneIsFlaggedOnceAfter2h(t *testing.T) {
+	home := betHome(t, "acme-hunt", huntBus, openMilestones, "acme-hunt  # money bet\n")
+	f := &fake{commits: huntCommits()} // no session and no tab: its claude has exited
+	day := func(h, m int) time.Time { return time.Date(2026, 12, 10, h, m, 0, 0, time.Local) }
+	runBets(t, home, f, day(15, 54)) // the last commit was 13:54:41: not 2 h yet
+	if got := stallLines(f.sent, "acme-hunt:lead"); len(got) != 0 {
+		t.Fatalf("flagged before 2 h of silence: %q", got)
+	}
+	runBets(t, home, f, day(15, 55))
+	got := stallLines(f.sent, "acme-hunt:lead")
+	if len(got) != 1 {
+		t.Fatalf("want one stall line for acme-hunt:lead at 15:55, got %d; sent: %q", len(got), f.sent)
+	}
+	if !strings.HasPrefix(got[0], Prefix) || !strings.Contains(got[0], "W3-1 (short new perps from day 2) FAIL") {
+		t.Fatalf("the stall line must be a WAKEWATCH line quoting the role's last line: %q", got[0])
+	}
+	runBets(t, home, f, day(16, 30))
+	runBets(t, home, f, day(17, 59))
+	if got := stallLines(f.sent, "acme-hunt:lead"); len(got) != 1 {
+		t.Fatalf("one alarm per stall, got %d: %q", len(got), got)
+	}
+	// the lead comes back (18:02 line and commit), then stalls again: a new alarm 2 h later
+	testutil.Write(t, filepath.Join(home, "bus", "acme-hunt.log"), huntBus+
+		"2026-12-10T18:02 ACK acme-hunt:lead -> crius:lead — lead restarted; W3-2 oi_spike pass rule committed before data\n")
+	f.commits["/repos/acme-hunt"] = append(f.commits["/repos/acme-hunt"], time.Date(2026, 12, 10, 18, 2, 52, 0, time.Local))
+	runBets(t, home, f, day(18, 10))
+	runBets(t, home, f, day(20, 2))
+	if got := stallLines(f.sent, "acme-hunt:lead"); len(got) != 1 {
+		t.Fatalf("flagged again before 2 h of new silence: %q", got)
+	}
+	runBets(t, home, f, day(20, 5))
+	got = stallLines(f.sent, "acme-hunt:lead")
+	if len(got) != 2 || !strings.Contains(got[1], "W3-2 oi_spike") {
+		t.Fatalf("want a second alarm naming the 18:02 line after the second stall, got %q", got)
+	}
+}
+
+// 12-06 22:14 .. 12-09 19:33: the lead's INFO, then only other roles' lines to it.
+const buyBus = "2026-12-06T21:52 NEED widget-buy:lead -> crius:lead — Please complete deploy PR 41\n" +
+	"2026-12-06T21:58 DECISION crius:lead -> widget-buy:lead — Deploy PR 41 completed. Run the baseline calls\n" +
+	"2026-12-06T22:14 INFO widget-buy:lead -> crius:lead — phase 2 done: develop vs new answers 50/50 equal; median 49.9 vs 0.4 ms\n" +
+	"2026-12-07T06:07 INFO tools:build -> widget-buy:lead — tools phase 1 installing now\n" +
+	"2026-12-07T06:09 INFO tools:build -> widget-buy:lead — my 06:07 INFO went to a typo\n" +
+	"2026-12-07T09:47 INFO tools:build -> widget-buy:lead — Heads-up: the guard goes on now\n"
+
+func TestABetLeadSilentForDaysWhileOthersPostToItIsFlaggedOnce(t *testing.T) {
+	home := betHome(t, "widget-buy", buyBus, openMilestones, "# bets\nwidget-buy\n")
+	f := &fake{commits: map[string][]time.Time{"/repos/widget-buy": {time.Date(2026, 12, 6, 22, 14, 7, 0, time.Local)}}}
+	runBets(t, home, f, time.Date(2026, 12, 7, 0, 15, 0, 0, time.Local))
+	got := stallLines(f.sent, "widget-buy:lead")
+	if len(got) != 1 || !strings.Contains(got[0], "phase 2 done") {
+		t.Fatalf("want one stall line for widget-buy:lead quoting its 22:14 INFO, got %q; sent: %q", got, f.sent)
+	}
+	// lines from other roles to it are not its own; a day and more later (past the 12 h window) it is still one alarm
+	for _, at := range []time.Time{time.Date(2026, 12, 7, 6, 10, 0, 0, time.Local), time.Date(2026, 12, 7, 9, 50, 0, 0, time.Local),
+		time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local), time.Date(2026, 12, 9, 19, 0, 0, 0, time.Local)} {
+		runBets(t, home, f, at)
+	}
+	if got := stallLines(f.sent, "widget-buy:lead"); len(got) != 1 {
+		t.Fatalf("one alarm per stall, got %d: %q", len(got), got)
+	}
+}
+
+func TestANonBetProjectStaysQuiet(t *testing.T) {
+	home := betHome(t, "acme-hunt", huntBus, openMilestones, "# no bet today\n")
+	f := &fake{commits: huntCommits()}
+	runBets(t, home, f, time.Date(2026, 12, 10, 17, 0, 0, 0, time.Local))
+	if got := stallLines(f.sent, "acme-hunt:lead"); len(got) != 0 {
+		t.Fatalf("a project not on the bet list was flagged: %q", got)
+	}
+}
+
+func TestABetWhoseGoalIsAllDoneStaysQuiet(t *testing.T) {
+	home := betHome(t, "acme-hunt", huntBus, doneMilestones, "acme-hunt\n")
+	f := &fake{commits: huntCommits()}
+	runBets(t, home, f, time.Date(2026, 12, 10, 17, 0, 0, 0, time.Local))
+	if got := stallLines(f.sent, "acme-hunt:lead"); len(got) != 0 {
+		t.Fatalf("a bet with no open milestone was flagged: %q", got)
+	}
+}
+
+func TestACommitWithin2hKeepsABetQuiet(t *testing.T) {
+	home := betHome(t, "acme-hunt", huntBus, openMilestones, "acme-hunt\n")
+	c := huntCommits()
+	c["/repos/acme-hunt"] = append(c["/repos/acme-hunt"], time.Date(2026, 12, 10, 15, 0, 0, 0, time.Local))
+	f := &fake{commits: c}
+	runBets(t, home, f, time.Date(2026, 12, 10, 16, 30, 0, 0, time.Local))
+	if got := stallLines(f.sent, "acme-hunt:lead"); len(got) != 0 {
+		t.Fatalf("a bet with a commit 90 min ago was flagged: %q", got)
+	}
+	runBets(t, home, f, time.Date(2026, 12, 10, 17, 1, 0, 0, time.Local))
+	if got := stallLines(f.sent, "acme-hunt:lead"); len(got) != 1 {
+		t.Fatalf("2 h after that commit it is a stall: %q", f.sent)
+	}
+}
+
+// A list, bus, GOAL or repo that cannot be read is said, never skipped.
+func TestABetThatCannotBeReadIsSaid(t *testing.T) {
+	at := time.Date(2026, 12, 10, 17, 0, 0, 0, time.Local)
+	cases := []struct {
+		name, want string
+		change     func(home string, f *fake)
+	}{
+		{"no list", "bets.projects", func(home string, f *fake) { os.Remove(BetsFile(home)) }},
+		{"no bus", "acme-hunt.log", func(home string, f *fake) { os.Remove(filepath.Join(home, "bus", "acme-hunt.log")) }},
+		{"repo unread", "not a git repository", func(home string, f *fake) {
+			f.commitErr = map[string]error{"/repos/acme-hunt": fmt.Errorf("not a git repository")}
+		}},
+		{"not in projects.toml", "not in projects.toml", func(home string, f *fake) {
+			testutil.Write(t, BetsFile(home), "acme-hunt\nghost-bet\n")
+		}},
+		{"goal unread", "acme-hunt-STATUS.md", func(home string, f *fake) { os.Remove(filepath.Join(home, "acme-hunt-STATUS.md")) }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			home := betHome(t, "acme-hunt", huntBus, openMilestones, "acme-hunt\n")
+			// a fresh commit: only the failed read may speak
+			f := &fake{commits: map[string][]time.Time{"/repos/acme-hunt": {at.Add(-time.Minute)}}}
+			c.change(home, f)
+			runBets(t, home, f, at)
+			runBets(t, home, f, at.Add(5*time.Minute)) // a failed look is said on its second run in a row (looks.go)
+			n := 0
+			for _, s := range f.sent {
+				if strings.Contains(s, c.want) && strings.Contains(s, "stall") {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Fatalf("want one line saying the bet stall check could not read %q, got: %q", c.want, f.sent)
+			}
+		})
+	}
+}
+
+// Review P2-1: a newest commit that goes (its branch deleted after a merge) moves the silence's start back; it is still
+// the same stall and says nothing again.
+func TestACommitThatGoesDoesNotRepeatTheAlarm(t *testing.T) {
+	home := betHome(t, "acme-hunt", huntBus, openMilestones, "acme-hunt\n")
+	f := &fake{commits: huntCommits()}
+	runBets(t, home, f, time.Date(2026, 12, 10, 16, 0, 0, 0, time.Local))
+	f.commits["/repos/acme-hunt"] = f.commits["/repos/acme-hunt"][:1] // 13:54 commits gone: the start moves to 13:54 line
+	runBets(t, home, f, time.Date(2026, 12, 10, 16, 5, 0, 0, time.Local))
+	f.commits["/repos/acme-hunt"] = nil
+	runBets(t, home, f, time.Date(2026, 12, 10, 16, 10, 0, 0, time.Local))
+	if got := stallLines(f.sent, "acme-hunt:lead"); len(got) != 1 {
+		t.Fatalf("one stall, one alarm: %q", got)
+	}
+}
+
+// No run may see the active spell (the Mac slept through it): a line after the alarm still makes the next stall new.
+func TestALineAfterTheAlarmMakesANewStallWithNoRunBetween(t *testing.T) {
+	home := betHome(t, "acme-hunt", huntBus, openMilestones, "acme-hunt\n")
+	f := &fake{commits: huntCommits()}
+	runBets(t, home, f, time.Date(2026, 12, 10, 16, 0, 0, 0, time.Local))
+	testutil.Write(t, filepath.Join(home, "bus", "acme-hunt.log"), huntBus+
+		"2026-12-10T17:00 INFO acme-hunt:lead -> crius:lead — W3-2 data fetched\n")
+	runBets(t, home, f, time.Date(2026, 12, 10, 19, 30, 0, 0, time.Local))
+	got := stallLines(f.sent, "acme-hunt:lead")
+	if len(got) != 2 || !strings.Contains(got[1], "W3-2 data fetched") {
+		t.Fatalf("want a second alarm for the stall after the 17:00 line, got %q", got)
+	}
+}
