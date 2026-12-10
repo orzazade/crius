@@ -207,6 +207,49 @@ func TestABetThatCannotBeReadIsSaid(t *testing.T) {
 	}
 }
 
+// A bet that stays unreadable for hours is said once, not every 20 min; once it reads again and then breaks again, it is
+// said again.
+func TestABetThatStaysUnreadableIsSaidOnceUntilItReadsAgain(t *testing.T) {
+	home := betHome(t, "acme-hunt", huntBus, openMilestones, "acme-hunt\n")
+	at := time.Date(2026, 12, 10, 14, 0, 0, 0, time.Local)
+	f := &fake{commits: map[string][]time.Time{"/repos/acme-hunt": {at.Add(-time.Minute)}}}
+	goal := filepath.Join(home, "acme-hunt-STATUS.md")
+	good, err := os.ReadFile(goal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unreadLines := func() int {
+		n := 0
+		for _, s := range f.sent {
+			if strings.Contains(s, "cannot read the GOAL") {
+				n++
+			}
+		}
+		return n
+	}
+	os.Remove(goal)
+	for i := 0; i <= 24; i++ { // every 5 min for 2 h
+		f.commits["/repos/acme-hunt"] = []time.Time{at.Add(time.Duration(5*i-1) * time.Minute)}
+		runBets(t, home, f, at.Add(time.Duration(5*i)*time.Minute))
+	}
+	if n := unreadLines(); n != 1 {
+		t.Fatalf("an unreadable GOAL for 2 h is said once, got %d: %q", n, f.sent)
+	}
+	testutil.Write(t, goal, string(good))
+	at = at.Add(125 * time.Minute)
+	f.commits["/repos/acme-hunt"] = []time.Time{at.Add(-time.Minute)}
+	runBets(t, home, f, at)
+	runBets(t, home, f, at.Add(5*time.Minute))
+	os.Remove(goal)
+	for i := 2; i <= 3; i++ {
+		f.commits["/repos/acme-hunt"] = []time.Time{at.Add(time.Duration(5*i-1) * time.Minute)}
+		runBets(t, home, f, at.Add(time.Duration(5*i)*time.Minute))
+	}
+	if n := unreadLines(); n != 2 {
+		t.Fatalf("broken again after it read fine: said again, got %d: %q", n, f.sent)
+	}
+}
+
 // Review P2-1: a newest commit that goes (its branch deleted after a merge) moves the silence's start back; it is still
 // the same stall and says nothing again.
 func TestACommitThatGoesDoesNotRepeatTheAlarm(t *testing.T) {

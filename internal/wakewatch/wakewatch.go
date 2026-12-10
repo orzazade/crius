@@ -358,7 +358,7 @@ func Run(d Deps) error {
 		if err != nil {
 			sendErr = err
 		}
-		if (strings.HasPrefix(a[0], "bus:") || strings.HasPrefix(a[0], "order:") || strings.HasPrefix(a[0], "folder:") || strings.HasPrefix(a[0], "restore:") || strings.HasPrefix(a[0], "handed:") || strings.HasPrefix(a[0], "dead:") || strings.HasPrefix(a[0], "waited:") || strings.HasPrefix(a[0], "t3idle:") || strings.HasPrefix(a[0], "prompt:") || strings.HasPrefix(a[0], "prompt-unread:") || strings.HasPrefix(a[0], "prompt-untold:") || strings.HasPrefix(a[0], "twins:") || strings.HasPrefix(a[0], "stall:")) && (err == nil || d.HandedOver != nil && d.HandedOver(err)) {
+		if (strings.HasPrefix(a[0], "bus:") || strings.HasPrefix(a[0], "order:") || strings.HasPrefix(a[0], "folder:") || strings.HasPrefix(a[0], "restore:") || strings.HasPrefix(a[0], "handed:") || strings.HasPrefix(a[0], "dead:") || strings.HasPrefix(a[0], "waited:") || strings.HasPrefix(a[0], "t3idle:") || strings.HasPrefix(a[0], "prompt:") || strings.HasPrefix(a[0], "prompt-unread:") || strings.HasPrefix(a[0], "prompt-untold:") || strings.HasPrefix(a[0], "twins:") || strings.HasPrefix(a[0], "stall:") || strings.HasPrefix(a[0], "bet-unread:") || a[0] == "bets-failed") && (err == nil || d.HandedOver != nil && d.HandedOver(err)) {
 			st.Typed[a[0]] = d.Now
 		}
 		// Crius's waiter wakes on a bus line: a wake that cannot be typed goes there, so none is lost (S2, 10-22).
@@ -405,7 +405,7 @@ func Run(d Deps) error {
 		base := strings.TrimSuffix(k, ":typed")
 		kind, rest, _ := strings.Cut(base, ":")
 		id, _, _ := strings.Cut(rest, ":")
-		seen := kind == "folder" || kind == "twins" || kind == "stall" && !active["bets-failed"] && !active["bet-unread:"+id] || kind == "restore" && !active["restore-unread"] || kind == "dead" && !active["roles-failed"] || kind == "handed" && !active[screensFailed] && !active["screen-failed:"+rest[:max(0, strings.LastIndex(rest, ":"))]]
+		seen := kind == "folder" || kind == "twins" || kind == "bet-unread" || kind == "bets-failed" || kind == "stall" && !active["bets-failed"] && !active["bet-unread:"+id] || kind == "restore" && !active["restore-unread"] || kind == "dead" && !active["roles-failed"] || kind == "handed" && !active[screensFailed] && !active["screen-failed:"+rest[:max(0, strings.LastIndex(rest, ":"))]]
 		if seen && !active[base] && !active[base+":typed"] && !hv.blind && !active["role-unread:"+id] {
 			delete(st.Typed, k)
 		}
