@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -242,5 +243,64 @@ func TestAUsageReadCoversNoRequestOfTheWeek(t *testing.T) {
 	}
 	if sp.MaxUSD == 0 || sp.Uncovered == 0 {
 		t.Fatalf("Max $%v, uncovered $%v: want the request 110 min after the line uncovered", sp.MaxUSD, sp.Uncovered)
+	}
+}
+
+// usageReply is a usage endpoint reply of a Max login in the shape it had live on 12-11 (keys and nesting as read then,
+// every value made up), with the five-hour window five: a JSON object, or null as every live reply of 12-11 gave it.
+func usageReply(five string) []byte {
+	week := qNow.Add(3 * 24 * time.Hour).Format("2006-01-02T15:04:05.000000+00:00")
+	return []byte(`{"five_hour":` + five + `,"seven_day":{"utilization":46.0,"utilization_precise":45.5,"resets_at":"` + week +
+		`","limit_dollars":null,"used_dollars":null,"remaining_dollars":null,"locked_reason":null},"seven_day_oauth_apps":null,` +
+		`"seven_day_opus":null,"seven_day_sonnet":null,"limits":[{"kind":"weekly_all","group":"weekly","percent":46,` +
+		`"severity":"normal","resets_at":"` + week + `","scope":null,"is_active":true,"percent_precise":45.5}],` +
+		`"message_limit":null,"meter":{"show_from":70.0,"warning":75.0,"critical":90.0},"pace":null,"indicator":null,` +
+		`"extra_usage":{"is_enabled":false}}`)
+}
+
+// 12-11: five_hour_pct was NULL in every quota row since 12-04 and crius-rec quota said FiveKnown false. The usage read
+// files a five-hour window whenever the reply has one, through the real parser, into the row and the login's report;
+// a reply whose five_hour is null (every live reply of 12-11, max1 and max3) leaves the 5-hour share unknown, never 0.
+func TestAUsageReplyWithAFiveHourWindowFillsTheFiveHourShare(t *testing.T) {
+	fiveReset := qNow.Add(2 * time.Hour)
+	for _, c := range []struct {
+		name, five string
+		known      bool
+	}{
+		{"five-hour window open", `{"utilization":31.0,"resets_at":"` + fiveReset.Format("2006-01-02T15:04:05.000000+00:00") + `"}`, true},
+		{"no five-hour window", `null`, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			x, l1, _, d1, _ := usageNight(t, true)
+			old := ReadMaxUsage
+			ReadMaxUsage = func(dir, _ string, now time.Time) (quota.MaxRead, error) {
+				if dir != d1 {
+					return quota.MaxRead{}, errors.New("no sign-in in the keychain")
+				}
+				return quota.ParseMaxUsage(usageReply(c.five), now)
+			}
+			t.Cleanup(func() { ReadMaxUsage = old })
+			x.run()
+			rows := x.q("select coalesce(five_hour_pct, 'NULL'), coalesce(five_reset, 'NULL') from quota where login = ? and sample_kind = ?",
+				l1, quota.UsageKind)
+			want := []string{"NULL", "NULL"}
+			if c.known {
+				want = []string{"31", fmt.Sprint(fiveReset.Unix())}
+			}
+			if len(rows) != 1 || strings.Join(rows[0], " ") != strings.Join(want, " ") {
+				t.Fatalf("usage row (five_hour_pct, five_reset) = %q, want one row %q", rows, want)
+			}
+			for _, a := range x.report().Accounts {
+				if a.Login != l1 {
+					continue
+				}
+				if a.FiveKnown != c.known || c.known && (a.FivePct != 31 || !a.FiveReset.Equal(fiveReset) || !a.FiveAt.Equal(qNow)) {
+					t.Errorf("max1 FiveKnown %v FivePct %v FiveReset %v FiveAt %v, want known %v", a.FiveKnown, a.FivePct,
+						a.FiveReset, a.FiveAt, c.known)
+				}
+				return
+			}
+			t.Fatalf("no report account for max1")
+		})
 	}
 }
