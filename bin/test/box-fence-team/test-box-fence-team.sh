@@ -486,6 +486,25 @@ out=$("$tool" t3 undo other 2>&1); rc=$?
 [ $rc = 0 ] && [[ $out == *"absent  $R/home/t-other/t3"* ]] && ok "t3 undo again is a no-op" || bad "t3 undo again rc=$rc" "$out"
 [ "$(crius_sum)" = "$before" ] && ok "crius's files the same after all t3 runs" || bad "crius changed" ""
 
+# 28: a team settings.json swapped for a symlink to another login's file is refused, and nothing of it is copied
+t3reset; mkdir -p "$CH/.claude"; echo '{"providerInstances":{},"token":"s3cret"}' > "$CH/.claude/.credentials.json"
+"$tool" t3 apply crius-next >/dev/null 2>&1 || bad "t3 apply for 28" ""
+rm -f "$TH/userdata/settings.json"; ln -s "$CH/.claude/.credentials.json" "$TH/userdata/settings.json"
+out=$("$tool" t3 apply crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"settings.json is a symlink; not following it"* ]] && ! /usr/bin/grep -rqs s3cret "$T/t3" && [ -L "$TH/userdata/settings.json" ] \
+  && ok "a symlinked team settings.json is refused, no secret copied" || bad "settings link rc=$rc" "$out"
+
+# 29: a T3 runtime with an absolute symlink is refused; crius's global npmrc is not copied; --node-dir must be absolute
+t3reset; ln -s /home/crius/t3/home/userdata "$CH/t3/home/runtime/versions/0.1.15/data"
+out=$("$tool" t3 apply crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"0.1.15 holds absolute symlinks"* ]] && [ ! -e "$TH/runtime/versions/0.1.15" ] && ok "runtime with an absolute symlink refused" || bad "runtime link rc=$rc" "$out"
+rm "$CH/t3/home/runtime/versions/0.1.15/data"
+mkdir -p "$CH/.nvm/versions/node/v24.21.0/etc"; echo '//registry.npmjs.org/:_authToken=npm_s3cret' > "$CH/.nvm/versions/node/v24.21.0/etc/npmrc"
+out=$("$tool" t3 apply crius-next 2>&1); rc=$?
+[ $rc = 0 ] && [ ! -e "$ND/etc/npmrc" ] && [ -d "$ND/etc" ] && ok "node copy leaves out etc/npmrc" || bad "npmrc rc=$rc" "$out"
+out=$("$tool" t3 apply crius-next --node-dir nodes/v24.21.0 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"--node-dir must be an absolute path"* ]] && ok "relative --node-dir refused" || bad "relative node rc=$rc" "$out"
+
 # 16: the script itself parses, and passes shellcheck when it is installed
 bash -n "$tool" && ok "bash -n" || bad "bash -n" ""
 if command -v shellcheck >/dev/null; then

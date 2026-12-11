@@ -295,6 +295,9 @@ t3_source() {
     || { echo "$nodesrc has no bin/node and bin/claude" >&2; return 1; }
 }
 
+# t3_abs_links <dir>: the symlinks in dir with an absolute target (they would point back into the crius user's files)
+t3_abs_links() { find "$1" -type l -exec sh -c 'for l; do t=$(readlink "$l"); case $t in /*) echo "$l -> $t";; esac; done' _ {} +; }
+
 t3_nodedir() { echo "$t3_libdir/node-$nodev"; }   # without $root: the path the unit and settings name
 
 t3_unit_text() {
@@ -331,7 +334,7 @@ t3_unit_text() {
 # t3_settings_ok: the team's T3 settings name the shared claude and the team's login dir for the default instance
 t3_settings_ok() {
   local nd; nd=$(t3_nodedir)
-  sudo cat -- "$settings" 2>/dev/null | jq -e --arg b "$nd/bin/claude" --arg h "/srv/crius/logins/$1" \
+  as_team cat -- "$settings" 2>/dev/null | jq -e --arg b "$nd/bin/claude" --arg h "/srv/crius/logins/$1" \
     '.providerInstances.claudeAgent | .driver == "claudeAgent" and .config.binaryPath == $b and .config.homePath == $h' >/dev/null 2>&1
 }
 
@@ -379,7 +382,7 @@ t3_check() {
     if t3_settings_ok "$team"; then item OK "$settings: claudeAgent uses $(t3_nodedir)/bin/claude and /srv/crius/logins/$team"
     else item MISSING "$settings: providerInstances.claudeAgent with binaryPath $(t3_nodedir)/bin/claude, homePath /srv/crius/logins/$team"; fi
 
-    if [ "$(sudo cat -- "$unitf" 2>/dev/null || true)" = "$(t3_unit_text "$team" "$port" "$hostip")" ] && [ "$(meta "$unitf" 2>/dev/null)" = "$u:$u 644" ]; then
+    if [ "$(as_team cat -- "$unitf" 2>/dev/null || true)" = "$(t3_unit_text "$team" "$port" "$hostip")" ] && [ "$(meta "$unitf" 2>/dev/null)" = "$u:$u 644" ]; then
       item OK "$unitf (port $port, host $hostip)"
     else item MISSING "$unitf as apply writes it (port $port, host $hostip)"; fi
   else
@@ -424,6 +427,7 @@ t3_apply() {
       || die "$dst exists but is not $host's T3 $v; run box-fence-team t3 undo $team first"
     echo "ok      $dst"
   else
+    s=$(t3_abs_links "$srcver"); [ -z "$s" ] || die "$srcver holds absolute symlinks that would point back into $host's files: $s"
     stage=$t3home/runtime/versions/.partial-$v
     if sudo test -e "$stage" || sudo test -L "$stage"; then as_team rm -rf -- "$stage"; fi
     as_team mkdir -m 0700 -- "$stage"
@@ -440,13 +444,15 @@ t3_apply() {
   if [ -L "$ndp" ]; then die "$ndp is a symlink; not following it"; fi
   if [ -d "$ndp" ]; then echo "ok      $ndp"
   else
-    s=$(find "$nodesrc" -type l -exec sh -c 'for l; do t=$(readlink "$l"); case $t in /*) echo "$l -> $t";; esac; done' _ {} +)
+    s=$(t3_abs_links "$nodesrc")
     [ -z "$s" ] || die "$nodesrc holds absolute symlinks that would point back into $host's files: $s"
+    [ -O "$nodesrc" ] && [ -z "$(find "$nodesrc" ! -type l -perm -o+w -print -quit)" ] \
+      || die "$nodesrc must be owned by $host (the user running this) with nothing writable by others; root copies it"
     stage=$root$t3_libdir/.partial-node-$nodev
     if sudo test -e "$stage" || sudo test -L "$stage"; then sudo rm -rf -- "$stage"; fi
     sudo mkdir -- "$stage"
-    tar -C "$nodesrc/.." -cf - "$nodev" | sudo tar -C "$stage" --no-same-owner -xf -
-    sudo chmod -R -- a+rX,go-w "$stage/$nodev"
+    tar -C "$nodesrc/.." -cf - --exclude "$nodev/etc/npmrc" "$nodev" | sudo tar -C "$stage" --no-same-owner -xf -
+    sudo chmod -R -- a+rX,go-w,u-s,g-s "$stage/$nodev"   # no setuid: root owns the copy
     sudo mv -- "$stage/$nodev" "$ndp"
     sudo rmdir -- "$stage"
     echo "put     $ndp"
@@ -457,7 +463,10 @@ t3_apply() {
   else
     want=$(jq -n --arg t "$team" --arg b "$nd/bin/claude" --arg h "/srv/crius/logins/$team" \
       '{driver: "claudeAgent", displayName: $t, config: {binaryPath: $b, homePath: $h}}')
-    if sudo test -e "$settings"; then cur=$(sudo cat -- "$settings"); else cur='{}'; fi
+    # read as the team user: as root, a settings.json the team swapped for a symlink would copy any root-readable
+    # file (another team's login) into a file the team owns
+    if [ -L "$settings" ]; then die "$settings is a symlink; not following it"; fi
+    if as_team test -e "$settings"; then cur=$(as_team cat -- "$settings"); else cur='{}'; fi
     tmp=$(printf '%s' "$cur" | jq --argjson w "$want" '.providerInstances.claudeAgent = ((.providerInstances.claudeAgent // {}) * $w)') \
       || die "$settings is not JSON; not changing it"
     printf '%s\n' "$tmp" | as_team tee -- "$settings.new" >/dev/null
@@ -468,7 +477,7 @@ t3_apply() {
   # 4. the unit, written by the team user
   as_team mkdir -p -- "$unitdir"
   want=$(t3_unit_text "$team" "$port" "$hostip")
-  if [ "$(sudo cat -- "$unitf" 2>/dev/null || true)" = "$want" ] && [ "$(meta "$unitf")" = "$u:$u 644" ]; then echo "ok      $unitf"
+  if [ "$(as_team cat -- "$unitf" 2>/dev/null || true)" = "$want" ] && [ "$(meta "$unitf")" = "$u:$u 644" ]; then echo "ok      $unitf"
   else
     if [ -L "$unitf" ]; then die "$unitf is a symlink; not following it"; fi
     printf '%s\n' "$want" | as_team tee -- "$unitf.new" >/dev/null
@@ -500,7 +509,7 @@ t3_undo() {
   t3_paths "$team"
   if [ -L "$t3dir" ]; then die "refused: $t3dir is a symlink"; fi
   # the node version this team's unit uses, read before the unit goes
-  nd=$(sudo sed -n "s#^Environment=PATH=$t3_libdir/node-\(v[0-9][0-9.]*\)/bin:.*#\1#p" -- "$unitf" 2>/dev/null | head -n 1 || true)
+  nd=$(as_team sed -n "s#^Environment=PATH=$t3_libdir/node-\(v[0-9][0-9.]*\)/bin:.*#\1#p" -- "$unitf" 2>/dev/null | head -n 1 || true)
 
   if tctl show-environment >/dev/null 2>&1; then
     tctl stop t3code.service 2>/dev/null || true
@@ -512,6 +521,7 @@ t3_undo() {
     if tctl show-environment >/dev/null 2>&1; then tctl daemon-reload; tctl reset-failed t3code.service 2>/dev/null || true; fi
   else echo "absent  $unitf"; fi
   # the folders apply made for the unit, only when empty (rmdir refuses a non-empty one)
+  as_team rm -f -- "$unitdir/default.target.wants/t3code.service"   # left when the manager was down
   for p in "$unitdir/default.target.wants" "$unitdir" "${unitdir%/user}" "${unitdir%/systemd/user}"; do
     if [ -d "$p" ] && [ ! -L "$p" ]; then as_team rmdir -- "$p" 2>/dev/null || true; fi
   done
@@ -524,7 +534,7 @@ t3_undo() {
   if [[ $nd =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     ndp=$root$t3_libdir/node-$nd other=""
     for f in $(sudo find "$root/home" -mindepth 1 -maxdepth 1 -name 't-*' ! -name "$u" -print); do
-      if sudo grep -qF -- "Environment=PATH=$t3_libdir/node-$nd/bin:" "$f/.config/systemd/user/t3code.service" 2>/dev/null; then other="$other ${f##*/}"; fi
+      if sudo -u "${f##*/}" -- grep -qF -- "Environment=PATH=$t3_libdir/node-$nd/bin:" "$f/.config/systemd/user/t3code.service" 2>/dev/null; then other="$other ${f##*/}"; fi
     done
     if [ -n "$other" ]; then echo "kept    $ndp (still used by:$other)"
     elif [ -d "$ndp" ] && [ ! -L "$ndp" ]; then sudo rm -rf -- "$ndp"; echo "removed $ndp"
@@ -549,7 +559,7 @@ while [ $# -gt 0 ]; do
   --force) [ "$cmd" = undo ] || usage; force=1; shift ;;
   --port) [ "$cmd" = t3-apply ] || [ "$cmd" = t3-check ] || usage; [ $# -ge 2 ] || usage; port=$2; shift 2 ;;
   --host) [ "$cmd" = t3-apply ] || [ "$cmd" = t3-check ] || usage; [ $# -ge 2 ] || usage; hostip=$2; shift 2 ;;
-  --node-dir) [ "$cmd" = t3-apply ] || [ "$cmd" = t3-check ] || usage; [ $# -ge 2 ] || usage; nodesrc=$2; shift 2 ;;
+  --node-dir) [ "$cmd" = t3-apply ] || [ "$cmd" = t3-check ] || usage; [ $# -ge 2 ] || usage; case $2 in /*) nodesrc=$2 ;; *) die "--node-dir must be an absolute path" ;; esac; shift 2 ;;
   *) usage ;;
   esac
 done
