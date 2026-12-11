@@ -505,6 +505,11 @@ out=$("$tool" t3 apply crius-next 2>&1); rc=$?
 out=$("$tool" t3 apply crius-next --node-dir nodes/v24.21.0 2>&1); rc=$?
 [ $rc = 1 ] && [[ $out == *"--node-dir must be an absolute path"* ]] && ok "relative --node-dir refused" || bad "relative node rc=$rc" "$out"
 
+# 30: on the box crius cannot enter /home/t-<team> (0750), so a plain [ -L ] or [ -d ] on a team path is always false
+# there; the fakes run as one user and cannot show it. Every test on a team path in the t3 stage goes through sudo test.
+plain=$(awk '/^# ---- t3:/{on=1} /^cmd=\$\{1:-\}/{on=0} on' "$tool" | /usr/bin/grep -nE '\[ (! )?-[LdefOrwx] "\$(1|p|t3dir|t3home|settings|unitf|unitdir|dst|stage)[/"]')
+[ -z "$plain" ] && ok "t3 stage tests team paths with sudo test only" || bad "plain test on a team path" "$plain"
+
 # 16: the script itself parses, and passes shellcheck when it is installed
 bash -n "$tool" && ok "bash -n" || bad "bash -n" ""
 if command -v shellcheck >/dev/null; then
