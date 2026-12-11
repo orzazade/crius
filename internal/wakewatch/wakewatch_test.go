@@ -66,6 +66,7 @@ type fake struct {
 	commits   map[string][]time.Time                         // repo -> when each of its commits was made (LastCommit)
 	commitErr map[string]error                               // repo -> the error a read of it gives
 	remoteBet func(host string, r BetRead) (BetFound, error) // what a box gives for a bet (BetRemote); nil: an error
+	falcon    func() ([]byte, error)                         // the Falcon hub's GET /sources; nil: every source works
 }
 
 func (f *fake) deps(home string, now time.Time) Deps {
@@ -166,6 +167,12 @@ func (f *fake) deps(home string, now time.Time) Deps {
 				}
 			}
 			return last, f.commitErr[repo]
+		},
+		Falcon: func() ([]byte, error) {
+			if f.falcon == nil {
+				return []byte(falconAllOK), nil
+			}
+			return f.falcon()
 		},
 		BetRemote: func(host string, r BetRead) (BetFound, error) {
 			if f.remoteBet == nil {

@@ -383,10 +383,11 @@ func span(d time.Duration) string {
 // that could not be read) is raised only once the read failed lookMisses runs in a row (st.SigninMiss, counted by misses
 // as every failed look is: looks.go; 11-17: five false wakes in 70 minutes, each read fine by hand a minute later); one
 // good read starts the count again. A week UNKNOWN waits while any read failed this run for the first time (it may be only that).
-// Each account whose sign-in needs renewing (WARN, EXPIRED) also gets an owner-queue card (signinCards).
+// Each account whose sign-in needs renewing (WARN, EXPIRED) also gets an owner-queue card (signinCards), and so does each
+// Falcon poll source whose polls all fail (falcon.go).
 func signins(d Deps, st *state) [][2]string {
-	out, due, fine := signinAlerts(d, st)
-	more, open := signinCards(d, st, due, fine)
+	out, due, fine, fal := signinAlerts(d, st)
+	more, open := signinCards(d, st, due, fine, fal)
 	for i, a := range out {
 		if id := open[a[0]]; id != "" { // Crius posts no second NEED-OWNER for it
 			out[i][1] += "; owner queue card " + id + " is open"
@@ -397,7 +398,7 @@ func signins(d Deps, st *state) [][2]string {
 
 // signinAlerts are the alerts of signins, the rows whose sign-in alerts (due: past the second-failure rule), and the
 // accounts whose card is to close (fine: OK, or off accounts.toml) with why, for signinCards.
-func signinAlerts(d Deps, st *state) (out [][2]string, due []SigninRow, fine map[string]string) {
+func signinAlerts(d Deps, st *state) (out [][2]string, due []SigninRow, fine map[string]string, fal falconSeen) {
 	fine = map[string]string{}
 	day := d.Now.Format("2006-01-02")
 	if st.Signin == nil {
@@ -459,7 +460,6 @@ func signinAlerts(d Deps, st *state) (out [][2]string, due []SigninRow, fine map
 			failed("login:" + r.Name)
 		}
 	}
-	st.SigninMiss = miss.counts()
 	for _, g := range weekGroups(w.Rows) {
 		if !slices.ContainsFunc(g, func(r SigninRow) bool { return !r.OffList }) {
 			continue
@@ -475,7 +475,9 @@ func signinAlerts(d Deps, st *state) (out [][2]string, due []SigninRow, fine map
 			raise("week:"+id+":"+g[0].Week, weekAlert(g, loc))
 		}
 	}
-	return out, due, fine
+	fal = falconAlerts(d, raise, failed) // after the week check: a hub not read is no reason to hold a week UNKNOWN
+	st.SigninMiss = miss.counts()
+	return out, due, fine, fal
 }
 
 // signCard is the owner-queue row wakewatch last opened or found for an account's sign-in state.
@@ -517,8 +519,9 @@ const noLongerWatched = "account no longer watched"
 // closes a card and leaves st.SigninCards as it is. A card the owner answered (st.SigninCards names it) is not opened
 // again while its state lasts. A queue never set up is passed over, as queueAsks does; any other failure is said once a
 // day, and a read that gave the rows with an error (a Repeat row's tell could not be saved) still keeps the cards.
-// opened is the open card of each due alert key ("signin:<account>:<state>"), for the wake to name.
-func signinCards(d Deps, st *state, due []SigninRow, fine map[string]string) (out [][2]string, opened map[string]string) {
+// opened is the open card of each due alert key ("signin:<account>:<state>"), for the wake to name. Falcon's failing
+// sources get their cards from the same queue read (falconCards); the sweep of cards no account owns leaves them.
+func signinCards(d Deps, st *state, due []SigninRow, fine map[string]string, fal falconSeen) (out [][2]string, opened map[string]string) {
 	if st.SigninCards == nil {
 		st.SigninCards = map[string]signCard{}
 	}
@@ -559,7 +562,7 @@ func signinCards(d Deps, st *state, due []SigninRow, fine map[string]string) (ou
 		delete(st.SigninCards, n)
 	}
 	for _, c := range q.Rows {
-		if c.State == ownerqueue.Open && c.From == cardFrom && !slices.ContainsFunc(Accounts, func(a Account) bool { return isCard(c, a.Name) }) {
+		if c.State == ownerqueue.Open && c.From == cardFrom && !isFalcon(c) && !slices.ContainsFunc(Accounts, func(a Account) bool { return isCard(c, a.Name) }) {
 			if err := closeCard(d, c.ID, noLongerWatched); err != nil {
 				return fail(err)
 			}
@@ -591,6 +594,9 @@ func signinCards(d Deps, st *state, due []SigninRow, fine map[string]string) (ou
 		}
 		st.SigninCards[r.Name] = signCard{r.State, id}
 		opened["signin:"+r.Name+":"+r.State] = id
+	}
+	if err := falconCards(d, st, q, fal, opened); err != nil {
+		return fail(err)
 	}
 	return out, opened
 }
@@ -629,7 +635,7 @@ func SigninAlerts(d Deps) []string {
 	var out []string
 	st := &state{}
 	for range lookMisses {
-		as, _, _ := signinAlerts(d, st) // no cards: the dry run changes nothing
+		as, _, _, _ := signinAlerts(d, st) // no cards: the dry run changes nothing
 		for _, a := range as {
 			out = append(out, a[1])
 		}

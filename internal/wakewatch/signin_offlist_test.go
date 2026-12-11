@@ -73,7 +73,7 @@ func TestWithNoAccountsTomlEveryLoginStillAlerts(t *testing.T) {
 func TestSigninAlertsDryRunSkipsTheOffListLogin(t *testing.T) {
 	home, max1 := offListHome(t)
 	lg := map[string]string{"personal": max1, "work-max": max1, "legion-max1": max1, "thinkpad-claude": max1}
-	got := strings.Join(SigninAlerts(Deps{Home: home, Now: signinNow, Login: logins(lg),
+	got := strings.Join(SigninAlerts(Deps{Home: home, Now: signinNow, Falcon: falconOK, Login: logins(lg),
 		Signin: reads(t, map[string]string{"personal": "ends-soon.json", "work-max3": "signed-out.json"}),
 		Spool: func(string) ([]byte, error) {
 			return oneLine(max1, 40, signinNow.Add(-time.Minute), signinNow.Add(30*time.Hour)), nil
@@ -98,7 +98,7 @@ func TestARowWithNoLoginMarksNothingOffList(t *testing.T) {
 // review 11-26 P2-2: the dry run says a read that keeps failing, as two live runs would; it never hides it as 0 alerts.
 func TestSigninAlertsDryRunSaysAFailedRead(t *testing.T) {
 	home := setup(t, nil)
-	got := strings.Join(SigninAlerts(Deps{Home: home, Now: signinNow, Login: logins(nil),
+	got := strings.Join(SigninAlerts(Deps{Home: home, Now: signinNow, Falcon: falconOK, Login: logins(nil),
 		Signin: reads(t, map[string]string{"legion-max1": "err:ssh: no route to host"}), Spool: spools(t, nil)}), "\n")
 	if !strings.Contains(got, "legion-max1") || !strings.Contains(got, "no route to host") {
 		t.Fatalf("the failed read is not said: %q", got)

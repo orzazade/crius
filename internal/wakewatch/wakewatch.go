@@ -133,6 +133,8 @@ type Deps struct {
 	Login func(a Account) (string, error)
 	// Spool gives one machine's statusline quota spool (quota.jsonl lines), nil when it keeps none (signin.go).
 	Spool func(host string) ([]byte, error)
+	// Falcon gives the Falcon hub's GET /sources (each poll source's health) read with Crius's own hub token (falcon.go).
+	Falcon func() ([]byte, error)
 	// LastCommit gives when repo's newest commit on a local branch was made, at or before until; zero when it has none
 	// (bets.go).
 	LastCommit func(repo string, until time.Time) (time.Time, error)
@@ -197,8 +199,8 @@ type state struct {
 	RigBoot     map[string]time.Time // project -> the boot rigDown last looked at for it: a newer one is a boot since
 	TabsGone    map[string]bool      // surface ids cmux has no tab for, said once in wakewatch-state.log while they stay gone (wrongFolder)
 	Signin      map[string]string    // sign-in alert key (account and state) -> the day it was raised (signin.go)
-	SigninCards map[string]signCard  // account -> its sign-in card last opened or found; the queue says which is open (signin.go)
-	SigninMiss  map[string]int       // read (status:<account>, login:<account>, spool:<host>) -> runs in a row it failed (signin.go)
+	SigninCards map[string]signCard  // account, or falcon:<source> -> its sign-in card last opened or found; the queue says which is open (signin.go, falcon.go)
+	SigninMiss  map[string]int       // read (status:<account>, login:<account>, spool:<host>, falcon:hub) -> runs in a row it failed (signin.go)
 	LookMiss    map[string]int       // failed-look alert key -> runs in a row it was raised (looks.go)
 	T3Spells    map[string]t3Spell   // "<project:role> <thread>" of each T3 builder -> its idle stretch (t3builder.go)
 	T3Builders  []string             // the builders last named (knownBuilders)

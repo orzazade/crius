@@ -109,7 +109,7 @@ func TestSigninUnreadWakesCriusAndAddsNoCard(t *testing.T) {
 	if rows := cardRows(t, home, signinNow); len(rows) != 0 {
 		t.Fatalf("a failed read put a card in the owner queue: %+v", rows)
 	}
-	SigninAlerts(Deps{Home: home, Now: signinNow, Login: logins(nil), Signin: reads(t, map[string]string{a.Name: "ended.json"}), Spool: spools(t, nil)})
+	SigninAlerts(Deps{Home: home, Now: signinNow, Falcon: falconOK, Login: logins(nil), Signin: reads(t, map[string]string{a.Name: "ended.json"}), Spool: spools(t, nil)})
 	if rows := cardRows(t, home, signinNow); len(rows) != 0 {
 		t.Fatalf("the dry run changed the queue: %+v", rows)
 	}
