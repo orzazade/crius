@@ -4,7 +4,8 @@
 // "crius-wakewatch clicks" posts each tab that waits on a prompt only the owner may answer (wakewatch.Clicks) and times
 // every open prompt (wakewatch.Prompts: crius:ops at 2 min, Crius at 3 or 10 min); launchd
 // starts it every minute. "crius-wakewatch signin" prints each Max account's sign-in end and state (wakewatch.Signins), which
-// every 5 min run also watches. Every 5 min run also restarts a session stopped by a provider error (wakewatch.ProviderErrors)
+// every 5 min run also watches, with Falcon's poll sources (wakewatch falcon.go); "crius-wakewatch signin --alerts" prints
+// what that watch would raise now, sent nowhere. Every 5 min run also restarts a session stopped by a provider error (wakewatch.ProviderErrors)
 // and, in the same look at each remote tmux tab, wakes Crius for a prompt open there 10 min;
 // "crius-wakewatch provider-errors [-fixtures DIR]" runs that sweep dry and prints what it saw and would do.
 // "crius-wakewatch t3-remote" runs the check of the T3 threads on other machines dry and prints what it read and would say.
@@ -102,7 +103,7 @@ func main() {
 	}
 	if len(os.Args) == 3 && os.Args[1] == "signin" && os.Args[2] == "--alerts" {
 		// dry run: the sign-in and week alerts one run would raise now, sent nowhere (wakewatch.SigninAlerts)
-		a := wakewatch.SigninAlerts(wakewatch.Deps{Home: store.Home(), Now: time.Now(), Signin: signinStatus, Login: loginOf, Spool: spool})
+		a := wakewatch.SigninAlerts(wakewatch.Deps{Home: store.Home(), Now: time.Now(), Signin: signinStatus, Login: loginOf, Spool: spool, Falcon: falconSources})
 		for _, l := range a {
 			fmt.Println(l)
 		}
@@ -189,7 +190,7 @@ func main() {
 			return sessionstate.List(filepath.Join(store.Home(), "sessions"))
 		}, Restore: restore, Waiters: waiters, Typed: outbox.Typed, Procs: procs,
 		SendTab: func(title, text string) error { return outbox.Send(store.Home(), title, text) }, Boot: bootTime, Claudes: claudes,
-		Thread: thread, RemoteThread: remoteThread, RemoteProcs: remoteProcs, Signin: signinStatus, Login: loginOf, Spool: spool,
+		Thread: thread, RemoteThread: remoteThread, RemoteProcs: remoteProcs, Signin: signinStatus, Login: loginOf, Spool: spool, Falcon: falconSources,
 		LastCommit: lastCommit, BetRemote: betRemote})
 	// the provider-error sweep runs every 5 min with the rest (night 11-16: it was a Crius model turn on a cron)
 	if _, perr := wakewatch.ProviderErrors(providerDeps(time.Now())); perr != nil {
