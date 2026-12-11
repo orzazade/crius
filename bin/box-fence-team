@@ -20,7 +20,21 @@
 #          only when empty. Refuses without --force: a non-empty worktrees/<team>, or a t-<team> of another shape
 #          than apply makes. Always refuses a team user with running processes. Never touches the crius user, its
 #          group, other teams, t3code or docker.
-# Not here: linger, a T3 server or unit for the team user, nftables, crius-kill, logins.
+#   t3 apply <team> [--port <n>] [--host <ip>] [--node-dir <dir>]
+#          the team user's own T3 server, so its threads run as t-<team>. Needs the fence above. Makes: a copy of the
+#          T3 runtime the crius user's t3code unit runs (version read from its ExecStart) in /home/t-<team>/t3/home
+#          (0700, owned by t-<team>; never crius's userdata, caches or service.env); a root-owned read-only copy of
+#          the nvm node folder that holds crius's claude (read from crius's T3 settings providerInstances binaryPath,
+#          or --node-dir) in /usr/local/lib/crius/node-<v>; the team's T3 settings entry providerInstances.claudeAgent
+#          (that claude, homePath /srv/crius/logins/<team>); linger for t-<team>; and the user unit
+#          /home/t-<team>/.config/systemd/user/t3code.service (port default 3774, host default 127.0.0.1), enabled
+#          and started. Refuses crius's port 3773 and a port another uid listens on. Never changes crius's unit.
+#   t3 check <team> [--port <n>] [--host <ip>] [--node-dir <dir>]
+#          one OK or MISSING line per item, exit 1 when any is missing (incl. unit active, port listening as t-<team>).
+#   t3 undo <team>
+#          stops, disables and removes the unit, disables linger, removes /home/t-<team>/t3 (as t-<team>), and the
+#          node copy when no other team's unit names it. Leaves the fence above; run this before plain undo.
+# Not here: nftables, crius-kill, logins, linking the team's T3 to the Mac app.
 # Tests: bin/test/box-fence-team/test-box-fence-team.sh (CRIUS_FENCE_ROOT puts every path under a temp dir there).
 set -euo pipefail
 
@@ -31,7 +45,8 @@ bin=$root/usr/local/bin/crius-t3
 sudoers_dir=$root/etc/sudoers.d
 
 die() { echo "box-fence-team: $*" >&2; exit 1; }
-usage() { echo "usage: box-fence-team apply <team> --crius-t3 <file> | check <team> | undo <team> [--force]" >&2; exit 2; }
+usage() { echo "usage: box-fence-team apply <team> --crius-t3 <file> | check <team> | undo <team> [--force]
+       box-fence-team t3 apply|check <team> [--port <n>] [--host <ip>] [--node-dir <dir>] | t3 undo <team>" >&2; exit 2; }
 
 # valid_team: lower-case letters, digits and dashes, starting with a letter; the user t-<team> fits in 32 chars.
 valid_team() {
@@ -215,21 +230,336 @@ undo() {
   else echo "absent  group $u"; fi
 }
 
-cmd=${1:-}; team=${2:-}
+# ---- t3: the team user's own T3 server (fence step 2, second part) ----
+# Every write inside the team user's home runs AS the team user (sudo -u), so a path the team user swapped for a
+# symlink can only ever reach files that user owns. Root writes only /usr/local/lib/crius/node-<v> and linger.
+# The crius user's own t3code unit, settings and runtime are only read (as crius), never changed.
+
+t3_rootu=root                                  # the owner of the shared node copy
+[ -z "$root" ] || t3_rootu=${CRIUS_FENCE_ROOT_USER:?tests set CRIUS_FENCE_ROOT_USER with CRIUS_FENCE_ROOT}
+t3_crius_port=3773                             # the crius user's t3code; refused even when its unit names none
+t3_libdir=/usr/local/lib/crius                 # shared, root-owned (ARCHITECTURE §5: hooks and tools go there too)
+t3_wait=${CRIUS_T3_WAIT:-30}                   # seconds to wait for the user manager and the port (tests: 1)
+
+# t3_paths <team>: sets u uid t3dir t3home unitdir unitf settings rt from t-<team>'s passwd entry. Refuses a home other
+# than /home/t-<team>: every rm of this stage is on t3dir, so its literal shape is checked here, once.
+t3_paths() {
+  local pw home
+  u=t-$1
+  pw=$(getent passwd "$u") || die "user $u is missing; run box-fence-team apply $1 first"
+  IFS=: read -r _ _ uid _ _ home _ <<<"$pw"
+  [[ $uid =~ ^[0-9]+$ ]] && [ "$uid" -ge 1000 ] || die "refused: $u has uid '$uid'; want a normal user (>= 1000)"
+  [ "$home" = "/home/$u" ] || die "refused: the home of $u is $home, not /home/$u"
+  t3dir=$root/home/$u/t3
+  [[ ${t3dir#"$root"} =~ ^/home/t-[a-z][a-z0-9-]*/t3$ ]] || die "refused: $t3dir is not /home/t-<team>/t3"
+  t3home=$t3dir/home
+  unitdir=$root/home/$u/.config/systemd/user
+  unitf=$unitdir/t3code.service
+  settings=$t3home/userdata/settings.json
+  rt=/run/user/$uid
+}
+
+as_team() { sudo -u "$u" -- "$@"; }
+tctl() { sudo -u "$u" -- env XDG_RUNTIME_DIR="$rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus" systemctl --user "$@"; }
+
+# t3_source: reads the crius user's t3code unit and T3 settings (as crius) and sets v (T3 runtime version), srcver
+# (its runtime dir), t3args (ExecStart arguments), oom (OOM and memory lines to copy), cport (its port), nodev and
+# nodesrc (the node folder that holds crius's claude; --node-dir overrides). Prints why and returns 1 when it cannot.
+t3_source() {
+  local cu line bin a bp
+  cu=$(systemctl --user cat t3code.service 2>/dev/null) || { echo "cannot read the $host user's t3code unit (run this as $host on the box)" >&2; return 1; }
+  line=$(printf '%s\n' "$cu" | sed -n 's/^ExecStart=//p' | sed '/^$/d' | tail -n 1)
+  bin=${line%% *}; t3args=""
+  [ "$bin" = "$line" ] || t3args=${line#* }
+  bin=${bin/#%h//home/$host}
+  if [[ $bin =~ ^/home/$host/t3/home/runtime/versions/([0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*)/t3$ ]]; then v=${BASH_REMATCH[1]}
+  else echo "the $host t3code ExecStart is '$line'; want /home/$host/t3/home/runtime/versions/<v>/t3 ..." >&2; return 1; fi
+  for a in $t3args; do
+    [[ $a =~ ^-{0,2}[a-z][a-z0-9-]*$ ]] || { echo "the $host t3code ExecStart has an argument this script does not copy: '$a'" >&2; return 1; }
+  done
+  t3args=$(echo $t3args)   # one space between words
+  srcver=$root/home/$host/t3/home/runtime/versions/$v
+  [ -x "$srcver/t3" ] && [ -f "$srcver/.install-complete" ] || { echo "$srcver is not a complete T3 runtime" >&2; return 1; }
+  oom=$(printf '%s\n' "$cu" | /usr/bin/grep -E '^(OOMScoreAdjust|OOMPolicy|MemoryHigh|MemoryMax|MemorySwapMax)=[A-Za-z0-9.%-]+$' || true)
+  cport=$(printf '%s\n' "$cu" | sed -n 's/^Environment=.*T3CODE_PORT=\([0-9]*\).*/\1/p' | tail -n 1)
+  if [ -z "$nodesrc" ]; then
+    bp=$(jq -r '.providerInstances // {} | .[] | .config.binaryPath // empty' "$root/home/$host/t3/home/userdata/settings.json" 2>/dev/null \
+         | sed -n "s#^/home/$host/\.nvm/versions/node/\(v[0-9][0-9.]*\)/bin/claude\$#/home/$host/.nvm/versions/node/\1#p" | sort -u)
+    [ "$(printf '%s\n' "$bp" | /usr/bin/grep -c .)" = 1 ] \
+      || { echo "cannot find one nvm node folder from $host's T3 providerInstances binaryPath (found: ${bp:-none}); pass --node-dir" >&2; return 1; }
+    nodesrc=$root$bp
+  fi
+  nodev=${nodesrc##*/}
+  [[ $nodev =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "node folder $nodesrc must end in v<major>.<minor>.<patch>" >&2; return 1; }
+  [ -d "$nodesrc" ] && [ ! -L "$nodesrc" ] && [ -x "$nodesrc/bin/node" ] && [ -e "$nodesrc/bin/claude" ] \
+    || { echo "$nodesrc has no bin/node and bin/claude" >&2; return 1; }
+}
+
+t3_nodedir() { echo "$t3_libdir/node-$nodev"; }   # without $root: the path the unit and settings name
+
+t3_unit_text() {
+  local team=$1 port=$2 hostip=$3 h=/home/$u nd
+  nd=$(t3_nodedir)
+  printf '%s\n' \
+    "# Written by box-fence-team t3 apply $team; box-fence-team t3 undo $team removes it." \
+    "[Unit]" \
+    "Description=T3 Code server for team $team (user $u)" \
+    "" \
+    "[Service]" \
+    "Type=simple" \
+    "WorkingDirectory=$h" \
+    "Environment=T3CODE_HOME=$h/t3/home" \
+    "Environment=T3CODE_PORT=$port" \
+    "Environment=T3CODE_HOST=$hostip" \
+    "Environment=T3CODE_NO_BROWSER=1" \
+    "Environment=CLAUDE_CONFIG_DIR=/srv/crius/logins/$team" \
+    "Environment=DISABLE_AUTOUPDATER=1" \
+    "Environment=PATH=$nd/bin:/usr/local/bin:/usr/bin:/bin" \
+    "ExecStart=$h/t3/home/runtime/versions/$v/t3${t3args:+ $t3args}" \
+    "KillMode=mixed" \
+    "Restart=always" \
+    "RestartSec=5"
+  [ -z "$oom" ] || printf '%s\n' "$oom"
+  printf '%s\n' \
+    "StandardOutput=append:$h/t3/home/userdata/logs/t3code.log" \
+    "StandardError=inherit" \
+    "" \
+    "[Install]" \
+    "WantedBy=default.target"
+}
+
+# t3_settings_ok: the team's T3 settings name the shared claude and the team's login dir for the default instance
+t3_settings_ok() {
+  local nd; nd=$(t3_nodedir)
+  sudo cat -- "$settings" 2>/dev/null | jq -e --arg b "$nd/bin/claude" --arg h "/srv/crius/logins/$1" \
+    '.providerInstances.claudeAgent | .driver == "claudeAgent" and .config.binaryPath == $b and .config.homePath == $h' >/dev/null 2>&1
+}
+
+# t3_port_uids <port>: the uids listening on that TCP port, one per line ("0" for root, which ss -e does not print);
+# nothing when the port is free.
+t3_port_uids() {
+  ss -ltnHe "sport = :$1" | while IFS= read -r l; do
+    if [[ $l =~ uid:([0-9]+) ]]; then echo "${BASH_REMATCH[1]}"; else echo 0; fi
+  done | sort -u
+}
+
+t3_valid_args() {   # <port> <host>
+  [[ $1 =~ ^[0-9]{4,5}$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ] || die "bad --port '$1': 1024..65535"
+  [[ $2 =~ ^[0-9A-Fa-f.:]+$ ]] || die "bad --host '$2': an IP address"
+}
+
+t3_check() {
+  local team=$1 port=$2 hostip=$3 bad=0 s have nd ok_src=1 lu
+  item() { if [ "$1" = OK ]; then echo "OK      $2"; else echo "MISSING $2"; bad=1; fi; }
+  t3_valid_args "$port" "$hostip"
+  t3_paths "$team"
+  s=$(user_shape "$team")
+  if [ -z "$s" ]; then item OK "user $u (the fence's shape)"; else item MISSING "user $u: $(tr '\n' ';' <<<"$s")"; fi
+  if t3_source; then item OK "$host's t3code: T3 $v, node $nodev"; else ok_src=0; item MISSING "$host's t3code unit and T3 settings readable"; fi
+
+  for p in "$t3dir" "$t3home"; do
+    have=""
+    if [ ! -L "$p" ] && have=$(meta "$p" 2>/dev/null) && [ "$have" = "$u:$u 700" ]; then item OK "$p ($have)"
+    else item MISSING "$p $u:$u 700 (have ${have:-none})"; fi
+  done
+  if [ $ok_src = 1 ]; then
+    have=$t3home/runtime/versions/$v
+    if sudo test -f "$have/.install-complete" && sudo cmp -s -- "$srcver/t3" "$have/t3" && case $(meta "$have/t3" 2>/dev/null) in "$u:$u "*) true ;; *) false ;; esac; then
+      item OK "$have (same t3 as $host's, owned by $u)"
+    else item MISSING "$have: a copy of $srcver owned by $u"; fi
+
+    nd=$root$(t3_nodedir); have=""
+    if [ -d "$nd" ] && [ ! -L "$nd" ] && [ -z "$(sudo find "$nd" \( ! -user "$t3_rootu" -o -perm -g+w -o -perm -o+w \) ! -type l -print -quit)" ]; then
+      item OK "$nd (owned by root, no write for group or others)"
+    else item MISSING "$nd: a root-owned read-only copy of $nodesrc"; fi
+    if have=$(as_team env PATH="$nd/bin:/usr/bin:/bin" "$nd/bin/claude" --version 2>&1) && [ -n "$have" ]; then
+      item OK "$u runs $nd/bin/claude --version: $have"
+    else item MISSING "$u runs $nd/bin/claude --version (got: ${have:-nothing})"; fi
+
+    if t3_settings_ok "$team"; then item OK "$settings: claudeAgent uses $(t3_nodedir)/bin/claude and /srv/crius/logins/$team"
+    else item MISSING "$settings: providerInstances.claudeAgent with binaryPath $(t3_nodedir)/bin/claude, homePath /srv/crius/logins/$team"; fi
+
+    if [ "$(sudo cat -- "$unitf" 2>/dev/null || true)" = "$(t3_unit_text "$team" "$port" "$hostip")" ] && [ "$(meta "$unitf" 2>/dev/null)" = "$u:$u 644" ]; then
+      item OK "$unitf (port $port, host $hostip)"
+    else item MISSING "$unitf as apply writes it (port $port, host $hostip)"; fi
+  else
+    item MISSING "runtime, node, settings and unit (need $host's t3code to compare)"
+  fi
+
+  if [ -e "$root/var/lib/systemd/linger/$u" ]; then item OK "linger for $u"; else item MISSING "linger for $u"; fi
+  if [ "$(tctl is-enabled t3code.service 2>/dev/null || true)" = enabled ]; then item OK "unit t3code of $u enabled"; else item MISSING "unit t3code of $u enabled"; fi
+  if [ "$(tctl is-active t3code.service 2>/dev/null || true)" = active ]; then item OK "unit t3code of $u active"; else item MISSING "unit t3code of $u active"; fi
+  lu=$(t3_port_uids "$port" | tr '\n' ' ')
+  if [ "$lu" = "$uid " ]; then item OK "port $port listening as $u"; else item MISSING "port $port listening as $u (uid $uid; listening uids: ${lu:-none})"; fi
+
+  [ $bad = 0 ] && echo "OK t3 for team $team"
+  return $bad
+}
+
+# t3_mkdir_team <path>: a folder the team user owns, mode 700, made by the team user
+t3_mkdir_team() {
+  if [ -L "$1" ]; then die "$1 is a symlink; not following it"; fi
+  if [ ! -d "$1" ]; then as_team mkdir -m 0700 -- "$1"; echo "made    $1"; fi
+  if [ "$(meta "$1")" != "$u:$u 700" ]; then
+    case $(meta "$1") in "$u:$u "*) ;; *) die "$1 is not owned by $u ($(meta "$1"))" ;; esac
+    as_team chmod -- 0700 "$1"; echo "set     $1 700"
+  fi
+}
+
+t3_apply() {
+  local team=$1 port=$2 hostip=$3 s lu dst stage nd ndp tmp want changed=0 i cur
+  t3_valid_args "$port" "$hostip"
+  t3_paths "$team"
+  s=$(user_shape "$team"); [ -z "$s" ] || die "user $u is not the fence's shape: $(tr '\n' ';' <<<"$s"); run box-fence-team check $team"
+  t3_source || exit 1
+  [ "$port" != "$t3_crius_port" ] && [ "$port" != "${cport:-$t3_crius_port}" ] || die "refused: port $port is the $host user's t3code port"
+  lu=$(t3_port_uids "$port" | /usr/bin/grep -vx "$uid" | tr '\n' ' ' || true)
+  [ -z "$lu" ] || die "refused: port $port is in use by uid ${lu% }"
+
+  # 1. the T3 runtime, copied from crius's by the team user (crius reads its own files; the team user writes)
+  for p in "$t3dir" "$t3home" "$t3home/runtime" "$t3home/runtime/versions" "$t3home/userdata" "$t3home/userdata/logs"; do t3_mkdir_team "$p"; done
+  dst=$t3home/runtime/versions/$v
+  if sudo test -e "$dst" || sudo test -L "$dst"; then
+    sudo test -f "$dst/.install-complete" && sudo cmp -s -- "$srcver/t3" "$dst/t3" \
+      || die "$dst exists but is not $host's T3 $v; run box-fence-team t3 undo $team first"
+    echo "ok      $dst"
+  else
+    stage=$t3home/runtime/versions/.partial-$v
+    if sudo test -e "$stage" || sudo test -L "$stage"; then as_team rm -rf -- "$stage"; fi
+    as_team mkdir -m 0700 -- "$stage"
+    tar -C "$srcver/.." -cf - "$v" | as_team tar -C "$stage" -xf -
+    as_team mv -- "$stage/$v" "$dst"
+    as_team rmdir -- "$stage"
+    echo "put     $dst"
+  fi
+
+  # 2. node with claude, copied by root to a shared root-owned read-only folder (one per node version)
+  nd=$(t3_nodedir); ndp=$root$nd
+  if [ ! -d "$root$t3_libdir" ]; then sudo mkdir -- "$root$t3_libdir"; echo "made    $root$t3_libdir"; fi
+  [ "$(meta "$root$t3_libdir")" = "root:root 755" ] || die "$root$t3_libdir is $(meta "$root$t3_libdir"), want root:root 755"
+  if [ -L "$ndp" ]; then die "$ndp is a symlink; not following it"; fi
+  if [ -d "$ndp" ]; then echo "ok      $ndp"
+  else
+    s=$(find "$nodesrc" -type l -exec sh -c 'for l; do t=$(readlink "$l"); case $t in /*) echo "$l -> $t";; esac; done' _ {} +)
+    [ -z "$s" ] || die "$nodesrc holds absolute symlinks that would point back into $host's files: $s"
+    stage=$root$t3_libdir/.partial-node-$nodev
+    if sudo test -e "$stage" || sudo test -L "$stage"; then sudo rm -rf -- "$stage"; fi
+    sudo mkdir -- "$stage"
+    tar -C "$nodesrc/.." -cf - "$nodev" | sudo tar -C "$stage" --no-same-owner -xf -
+    sudo chmod -R -- a+rX,go-w "$stage/$nodev"
+    sudo mv -- "$stage/$nodev" "$ndp"
+    sudo rmdir -- "$stage"
+    echo "put     $ndp"
+  fi
+
+  # 3. the team's T3 settings: the default Claude instance uses the shared claude and the team's login dir
+  if t3_settings_ok "$team"; then echo "ok      $settings"
+  else
+    want=$(jq -n --arg t "$team" --arg b "$nd/bin/claude" --arg h "/srv/crius/logins/$team" \
+      '{driver: "claudeAgent", displayName: $t, config: {binaryPath: $b, homePath: $h}}')
+    if sudo test -e "$settings"; then cur=$(sudo cat -- "$settings"); else cur='{}'; fi
+    tmp=$(printf '%s' "$cur" | jq --argjson w "$want" '.providerInstances.claudeAgent = ((.providerInstances.claudeAgent // {}) * $w)') \
+      || die "$settings is not JSON; not changing it"
+    printf '%s\n' "$tmp" | as_team tee -- "$settings.new" >/dev/null
+    as_team mv -f -- "$settings.new" "$settings"
+    echo "put     $settings"; changed=1
+  fi
+
+  # 4. the unit, written by the team user
+  as_team mkdir -p -- "$unitdir"
+  want=$(t3_unit_text "$team" "$port" "$hostip")
+  if [ "$(sudo cat -- "$unitf" 2>/dev/null || true)" = "$want" ] && [ "$(meta "$unitf")" = "$u:$u 644" ]; then echo "ok      $unitf"
+  else
+    if [ -L "$unitf" ]; then die "$unitf is a symlink; not following it"; fi
+    printf '%s\n' "$want" | as_team tee -- "$unitf.new" >/dev/null
+    as_team chmod -- 0644 "$unitf.new"
+    as_team mv -f -- "$unitf.new" "$unitf"
+    echo "put     $unitf"; changed=1
+  fi
+
+  # 5. linger, so the team user's manager runs without a login; then start the unit
+  if [ -e "$root/var/lib/systemd/linger/$u" ]; then echo "ok      linger $u"
+  else sudo loginctl enable-linger "$u"; echo "set     linger $u"; fi
+  i=0; until tctl show-environment >/dev/null 2>&1; do
+    i=$((i + 1)); [ $i -le $((t3_wait * 2)) ] || die "the systemd user manager of $u did not come up"; sleep 0.5
+  done
+  if [ $changed = 1 ]; then tctl daemon-reload; fi
+  if [ "$(tctl is-enabled t3code.service 2>/dev/null || true)" != enabled ]; then tctl enable t3code.service; echo "set     enabled t3code of $u"; fi
+  if [ $changed = 1 ] || [ "$(tctl is-active t3code.service 2>/dev/null || true)" != active ]; then
+    tctl restart t3code.service; echo "started t3code of $u"
+  else echo "ok      t3code of $u active"; fi
+  i=0; until [ "$(t3_port_uids "$port" | tr '\n' ' ')" = "$uid " ]; do
+    i=$((i + 1)); [ $i -le "$t3_wait" ] || break; sleep 1
+  done
+
+  t3_check "$team" "$port" "$hostip"
+}
+
+t3_undo() {
+  local team=$1 nd ndp other f
+  t3_paths "$team"
+  if [ -L "$t3dir" ]; then die "refused: $t3dir is a symlink"; fi
+  # the node version this team's unit uses, read before the unit goes
+  nd=$(sudo sed -n "s#^Environment=PATH=$t3_libdir/node-\(v[0-9][0-9.]*\)/bin:.*#\1#p" -- "$unitf" 2>/dev/null | head -n 1 || true)
+
+  if tctl show-environment >/dev/null 2>&1; then
+    tctl stop t3code.service 2>/dev/null || true
+    tctl disable t3code.service 2>/dev/null || true
+    echo "stopped t3code of $u"
+  else echo "absent  user manager of $u (nothing runs)"; fi
+  if [ -L "$unitf" ] || sudo test -e "$unitf"; then
+    as_team rm -f -- "$unitf"; echo "removed $unitf"
+    if tctl show-environment >/dev/null 2>&1; then tctl daemon-reload; tctl reset-failed t3code.service 2>/dev/null || true; fi
+  else echo "absent  $unitf"; fi
+  # the folders apply made for the unit, only when empty (rmdir refuses a non-empty one)
+  for p in "$unitdir/default.target.wants" "$unitdir" "${unitdir%/user}" "${unitdir%/systemd/user}"; do
+    if [ -d "$p" ] && [ ! -L "$p" ]; then as_team rmdir -- "$p" 2>/dev/null || true; fi
+  done
+
+  if [ -e "$root/var/lib/systemd/linger/$u" ]; then sudo loginctl disable-linger "$u"; echo "removed linger $u"
+  else echo "absent  linger $u"; fi
+
+  if sudo test -d "$t3dir"; then as_team rm -rf -- "$t3dir"; echo "removed $t3dir"; else echo "absent  $t3dir"; fi
+
+  if [[ $nd =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    ndp=$root$t3_libdir/node-$nd other=""
+    for f in $(sudo find "$root/home" -mindepth 1 -maxdepth 1 -name 't-*' ! -name "$u" -print); do
+      if sudo grep -qF -- "Environment=PATH=$t3_libdir/node-$nd/bin:" "$f/.config/systemd/user/t3code.service" 2>/dev/null; then other="$other ${f##*/}"; fi
+    done
+    if [ -n "$other" ]; then echo "kept    $ndp (still used by:$other)"
+    elif [ -d "$ndp" ] && [ ! -L "$ndp" ]; then sudo rm -rf -- "$ndp"; echo "removed $ndp"
+    else echo "absent  $ndp"; fi
+  fi
+  if [ -d "$root$t3_libdir" ] && [ -z "$(sudo find "$root$t3_libdir" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    sudo rmdir -- "$root$t3_libdir"; echo "removed $root$t3_libdir"
+  fi
+}
+
+cmd=${1:-}
+[ $# -eq 0 ] || shift
+if [ "$cmd" = t3 ]; then cmd=t3-${1:-}; [ $# -eq 0 ] || shift; fi
+team=${1:-}
 [ -n "$cmd" ] && [ -n "$team" ] || usage
 valid_team "$team" || { echo "box-fence-team: bad team name '$team': lower-case letters, digits and dashes, starting with a letter, at most 30 chars (t-<team> <= 32)" >&2; exit 2; }
-shift 2
-src="" force=0
+shift
+src="" force=0 port=3774 hostip=127.0.0.1 nodesrc=""
 while [ $# -gt 0 ]; do
   case $1 in
   --crius-t3) [ "$cmd" = apply ] && [ $# -ge 2 ] || usage; src=$2; shift 2 ;;
   --force) [ "$cmd" = undo ] || usage; force=1; shift ;;
+  --port) [ "$cmd" = t3-apply ] || [ "$cmd" = t3-check ] || usage; [ $# -ge 2 ] || usage; port=$2; shift 2 ;;
+  --host) [ "$cmd" = t3-apply ] || [ "$cmd" = t3-check ] || usage; [ $# -ge 2 ] || usage; hostip=$2; shift 2 ;;
+  --node-dir) [ "$cmd" = t3-apply ] || [ "$cmd" = t3-check ] || usage; [ $# -ge 2 ] || usage; nodesrc=$2; shift 2 ;;
   *) usage ;;
   esac
 done
+case $cmd in t3-*) cd / ;; esac
 case $cmd in
 apply) apply "$team" "$src" ;;
 check) check "$team" ;;
 undo) undo "$team" "$force" ;;
+t3-apply) t3_apply "$team" "$port" "$hostip" ;;
+t3-check) t3_check "$team" "$port" "$hostip" ;;
+t3-undo) t3_undo "$team" ;;
 *) usage ;;
 esac

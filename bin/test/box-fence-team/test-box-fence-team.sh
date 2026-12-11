@@ -41,7 +41,7 @@ case "$1" in
 --) new=$(strip0 "$2"); cur=$(get "$3") || exit 1; cur=${cur#* }
     if [ ${#2} -lt 5 ] && [ -d "$3" ] && [ ${#cur} = 4 ] && [ ${#new} = 3 ]; then new=${cur:0:1}$new; fi
     set_mode "$new" "$3" ;;
-+x) exec /bin/chmod "$@" ;;
++x|-R) exec /bin/chmod "$@" ;;
 *) exit 9 ;;
 esac
 EOF
@@ -120,19 +120,72 @@ case " ${FAKE_PROCS:-} " in *" $2 "*) echo 4242 ;; *) exit 1 ;; esac
 EOF
 # fake sudo: runs the command as is; for "sudo -n -u U -- /usr/bin/printenv HOME" prints U's home the way Ubuntu's
 # env_reset sets it (FAKE_SUDO_KEEPS_HOME=1: the caller's HOME, as a sudo that keeps HOME would)
+# "sudo -u U -- cmd" runs cmd with FAKE_AS=U, then records every new path under U's home as owned by U with its real mode
 cat > "$tmp/bin/sudo" <<'EOF'
 #!/bin/bash
 if [ "$1 $2" = "-n -u" ] && [ "$4 $5 $6" = "-- /usr/bin/printenv HOME" ]; then
   [ -n "${FAKE_SUDO_KEEPS_HOME:-}" ] && { echo "$HOME"; exit 0; }
   /usr/bin/grep "^$3:" "$FAKE_DB/passwd" | cut -d: -f6; exit 0
 fi
+if [ "$1" = -u ] && [ "$3" = -- ]; then
+  U=$2; shift 3
+  echo "$U $*" >> "$FAKE_DB/as"
+  FAKE_AS=$U "$@"; rc=$?
+  . "$(dirname "$0")/_meta"
+  h=$CRIUS_FENCE_ROOT/home/$U
+  if [ -d "$h" ]; then find "$h" | while IFS= read -r p; do f=$FAKE_DB/meta/$(k "$p")
+    [ -e "$f" ] || echo "$U:$U $(/usr/bin/stat -c %a "$p" 2>/dev/null || /usr/bin/stat -f %Lp "$p")" > "$f"; done; fi
+  exit $rc
+fi
 exec "$@"
 EOF
+# systemctl --user: as crius only "cat t3code.service" (prints $FAKE_DB/crius-unit); as a team user it keeps the unit's
+# state in $FAKE_DB/units/<user> and, on start, adds "<port> <uid>" to $FAKE_DB/listen (unless FAKE_T3_NO_LISTEN)
+cat > "$tmp/bin/systemctl" <<'EOF'
+#!/bin/bash
+as=${FAKE_AS:-crius}
+echo "$as $*" >> "$FAKE_DB/calls"
+[ "$1" = --user ] || exit 9; shift
+if [ "$as" = crius ]; then
+  [ "$*" = "cat t3code.service" ] && [ -f "$FAKE_DB/crius-unit" ] || exit 1
+  echo "# /home/crius/.config/systemd/user/t3code.service"; cat "$FAKE_DB/crius-unit"; exit 0
+fi
+[ -e "$CRIUS_FENCE_ROOT/var/lib/systemd/linger/$as" ] || { echo "Failed to connect to bus" >&2; exit 1; }
+st=$FAKE_DB/units/$as; mkdir -p "$st"
+uf=$CRIUS_FENCE_ROOT/home/$as/.config/systemd/user/t3code.service
+uid=$(/usr/bin/grep "^$as:" "$FAKE_DB/passwd" | cut -d: -f3)
+unlisten() { touch "$FAKE_DB/listen"; awk -v u="$uid" '$2 != u' "$FAKE_DB/listen" > "$FAKE_DB/l.new"; mv "$FAKE_DB/l.new" "$FAKE_DB/listen"; }
+case "$1" in
+show-environment|daemon-reload|reset-failed) ;;
+is-enabled) [ -e "$st/enabled" ] && { echo enabled; exit 0; }; echo disabled; exit 1 ;;
+is-active) [ -e "$st/active" ] && { echo active; exit 0; }; echo inactive; exit 3 ;;
+enable) [ -f "$uf" ] || exit 1; touch "$st/enabled"; mkdir -p "${uf%/*}/default.target.wants" ;;
+disable) rm -f "$st/enabled"; rmdir "${uf%/*}/default.target.wants" 2>/dev/null; true ;;
+restart) [ -f "$uf" ] || exit 1; unlisten; touch "$st/active"
+  [ -n "${FAKE_T3_NO_LISTEN:-}" ] || echo "$(sed -n 's/^Environment=T3CODE_PORT=//p' "$uf") $uid" >> "$FAKE_DB/listen" ;;
+stop) rm -f "$st/active"; unlisten ;;
+*) echo "fake systemctl: $*" >&2; exit 9 ;;
+esac
+EOF
+cat > "$tmp/bin/loginctl" <<'EOF'
+#!/bin/bash
+d=$CRIUS_FENCE_ROOT/var/lib/systemd/linger
+case $1 in enable-linger) mkdir -p "$d" && touch "$d/$2" ;; disable-linger) rm -f "$d/$2" ;; *) exit 9 ;; esac
+EOF
+# ss -ltnHe "sport = :P": a line per "P uid" in $FAKE_DB/listen (uid 0 prints no uid:, as the real ss)
+cat > "$tmp/bin/ss" <<'EOF'
+#!/bin/bash
+[ "$1" = -ltnHe ] || exit 9
+p=${2#sport = :}
+[ -f "$FAKE_DB/listen" ] || exit 0
+awk -v p="$p" '$1 == p { printf "LISTEN 0 511 127.0.0.1:%s 0.0.0.0:*%s ino:1\n", p, ($2 == 0 ? "" : " uid:" $2) }' "$FAKE_DB/listen"
+EOF
 chmod +x "$tmp/bin/"*
-export PATH="$tmp/bin:$PATH" FAKE_DB="$DB" CRIUS_FENCE_ROOT="$R"
+export PATH="$tmp/bin:$PATH" FAKE_DB="$DB" CRIUS_FENCE_ROOT="$R" CRIUS_T3_WAIT=1
+CRIUS_FENCE_ROOT_USER=$(whoami); export CRIUS_FENCE_ROOT_USER
 
 reset() {
-  rm -rf "$R" "$DB"; mkdir -p "$R/etc/sudoers.d" "$R/usr/local/bin" "$R/srv" "$R/home/crius" "$DB/meta"
+  rm -rf "$R" "$DB"; mkdir -p "$R/etc/sudoers.d" "$R/usr/local/bin" "$R/usr/local/lib" "$R/srv" "$R/home/crius" "$DB/meta"
   printf 'root:x:0:0:root:/root:/bin/bash\ncrius:x:1000:1000:crius:/home/crius:/bin/bash\n' > "$DB/passwd"
   printf 'root:x:0:\nsudo:x:27:crius\ndocker:x:111:crius\ncrius:x:1000:\n' > "$DB/group"
   printf 'root:*:1::::::\ncrius:$6$hash:1::::::\n' > "$DB/shadow"
@@ -230,7 +283,7 @@ out=$(FAKE_PROCS=t-other "$tool" undo other --force 2>&1); rc=$?
 # 11: undo --force of the last team leaves the box as before apply
 out=$("$tool" undo other --force 2>&1); rc=$?
 left=$(cd "$R" && find . -mindepth 1 | sort | tr '\n' ' ')
-[ $rc = 0 ] && [ "$left" = "./etc ./etc/sudoers.d ./etc/sudoers.d/90-crius ./home ./home/crius ./srv ./usr ./usr/local ./usr/local/bin " ] \
+[ $rc = 0 ] && [ "$left" = "./etc ./etc/sudoers.d ./etc/sudoers.d/90-crius ./home ./home/crius ./srv ./usr ./usr/local ./usr/local/bin ./usr/local/lib " ] \
   && ok "undo of the last team removes crius-t3 and /srv/crius" || bad "undo last rc=$rc left=[$left]" "$out"
 [ "$(cat "$DB/passwd")" = "$(printf 'root:x:0:0:root:/root:/bin/bash\ncrius:x:1000:1000:crius:/home/crius:/bin/bash')" ] \
   && [ "$(cat "$DB/group")" = "$(printf 'root:x:0:\nsudo:x:27:crius\ndocker:x:111:crius\ncrius:x:1000:')" ] && ok "users and groups as before apply" || bad "db" "$(cat "$DB/passwd" "$DB/group")"
@@ -288,6 +341,150 @@ out=$(FAKE_VISUDO_BAD=1 "$tool" apply crius-next --crius-t3 "$t3" 2>&1); rc=$?
 out=$(FAKE_VISUDO_ALL_BAD=1 "$tool" apply crius-next --crius-t3 "$t3" 2>&1); rc=$?
 [ $rc = 1 ] && [[ $out == *"removed $R/etc/sudoers.d/91-crius-crius-next again"* ]] && [ ! -e "$R/etc/sudoers.d/91-crius-crius-next" ] \
   && [ -e "$R/etc/sudoers.d/90-crius" ] && ok "visudo -c failure removes the new file" || bad "visudo c rc=$rc" "$out"
+
+# ---- t3: the team user's own T3 server ----
+# t3reset: a box with the fence for crius-next and other, and crius's T3 as on Legion (unit, runtime, settings, node)
+CH=$R/home/crius
+t3reset() {
+  reset
+  "$tool" apply crius-next --crius-t3 "$t3" >/dev/null 2>&1 && "$tool" apply other --crius-t3 "$t3" >/dev/null 2>&1 || bad "t3reset: fence apply" ""
+  local rv=$CH/t3/home/runtime/versions/0.1.15 nv=$CH/.nvm/versions/node/v24.21.0
+  mkdir -p "$rv/client" "$CH/t3/home/userdata/logs" "$CH/t3/caches" "$nv/bin" "$nv/lib/node_modules/@anthropic-ai/claude-code"
+  printf '#!/bin/sh\necho t3 0.1.15\n' > "$rv/t3"; echo 0.1.15 > "$rv/.install-complete"; echo js > "$rv/client/app.js"
+  /bin/chmod 755 "$rv/t3"
+  echo 'CRIUS_PAIRING=secret' > "$CH/t3/home/service.env"; echo crius-state > "$CH/t3/home/userdata/state.db"
+  printf '{"providerInstances":{"claudeAgent":{"driver":"claudeAgent","config":{"homePath":"~/.claude-work-max1","binaryPath":"/home/crius/.nvm/versions/node/v24.21.0/bin/claude"}}},"x":1}\n' > "$CH/t3/home/userdata/settings.json"
+  printf '#!/bin/sh\nexec /bin/sh "$@"\n' > "$nv/bin/node"; /bin/chmod 775 "$nv/bin/node"
+  printf '#!/usr/bin/env node\necho "2.1.0 (Claude Code)"\n' > "$nv/lib/node_modules/@anthropic-ai/claude-code/cli.js"
+  /bin/chmod 775 "$nv/lib/node_modules/@anthropic-ai/claude-code/cli.js"
+  ln -s ../lib/node_modules/@anthropic-ai/claude-code/cli.js "$nv/bin/claude"
+  printf '%s\n' '[Unit]' 'Description=T3 Code' '[Service]' 'EnvironmentFile=/home/crius/t3/home/service.env' \
+    'Environment=T3CODE_HOME=/home/crius/t3/home' 'Environment=T3CODE_PORT=3773' 'ExecStart=%h/t3/home/runtime/versions/0.1.15/t3 serve' \
+    'KillMode=mixed' 'Restart=always' 'OOMScoreAdjust=-500' 'OOMPolicy=continue' 'MemoryMax=8G; rm -rf /' > "$DB/crius-unit"
+  rm -f "$DB/calls" "$DB/as" "$DB/listen"
+}
+crius_sum() { (cd "$CH" && find . -type f -o -type l | sort | while IFS= read -r f; do echo "$f $(cksum < "$f")"; done; cksum < "$DB/crius-unit") | cksum; }
+T=$R/home/t-crius-next; TH=$T/t3/home; U=$T/.config/systemd/user/t3code.service; ND=$R/usr/local/lib/crius/node-v24.21.0
+
+# 17: usage of the t3 subcommand
+for a in "t3" "t3 apply" "t3 zap crius-next" "t3 apply crius-next --force" "t3 undo crius-next --port 3774" "apply crius-next --port 3774" \
+         "t3 apply crius-next --port"; do
+  out=$("$tool" $a 2>&1); rc=$?
+  [ $rc = 2 ] && [[ $out == *usage* ]] && ok "usage for '$a'" || bad "usage '$a' rc=$rc" "$out"
+done
+
+# 18: t3 check fails on a box with only the fence, and names what is missing
+t3reset; before=$(crius_sum)
+out=$("$tool" t3 check crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"MISSING $T/t3 "* ]] && [[ $out == *"MISSING unit t3code of t-crius-next active"* ]] && [[ $out == *"MISSING port 3774 listening as t-crius-next"* ]] \
+  && [[ $out == *"MISSING linger for t-crius-next"* ]] && [[ $out != *"OK t3 for team"* ]] && ok "t3 check fails before t3 apply" || bad "t3 check fresh rc=$rc" "$out"
+
+# 19: t3 apply refuses a port another uid listens on, and crius's port, and makes nothing
+echo "3774 1000" > "$DB/listen"
+out=$("$tool" t3 apply crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"refused: port 3774 is in use by uid 1000"* ]] && [ ! -e "$T/t3" ] && [ ! -e "$R/var/lib/systemd/linger/t-crius-next" ] \
+  && ok "t3 apply refuses a port in use" || bad "port in use rc=$rc" "$out"
+echo "3774 0" > "$DB/listen"
+out=$("$tool" t3 apply crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"refused: port 3774 is in use by uid 0"* ]] && [ ! -e "$T/t3" ] && ok "t3 apply refuses a port root listens on" || bad "port root rc=$rc" "$out"
+rm -f "$DB/listen"
+out=$("$tool" t3 apply crius-next --port 3773 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"port 3773 is the crius user's t3code port"* ]] && [ ! -e "$T/t3" ] && ok "t3 apply refuses crius's port" || bad "port 3773 rc=$rc" "$out"
+for p in 80 99999 abc; do
+  out=$("$tool" t3 apply crius-next --port "$p" 2>&1); rc=$?
+  [ $rc = 1 ] && [[ $out == *"bad --port"* ]] && ok "t3 apply refuses port '$p'" || bad "port $p rc=$rc" "$out"
+done
+out=$("$tool" t3 apply crius-next --host '127.0.0.1;x' 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"bad --host"* ]] && ok "t3 apply refuses a bad host" || bad "host rc=$rc" "$out"
+
+# 20: t3 apply makes the server; check passes
+out=$("$tool" t3 apply crius-next 2>&1); rc=$?
+[ $rc = 0 ] && [[ $out == *"OK t3 for team crius-next"* ]] && [[ $out != *MISSING* ]] && ok "t3 apply then t3 check passes" || bad "t3 apply rc=$rc" "$out"
+want_unit="ExecStart=/home/t-crius-next/t3/home/runtime/versions/0.1.15/t3 serve"
+for l in "$want_unit" "Environment=T3CODE_HOME=/home/t-crius-next/t3/home" "Environment=T3CODE_PORT=3774" "Environment=T3CODE_HOST=127.0.0.1" \
+         "Environment=T3CODE_NO_BROWSER=1" "Environment=CLAUDE_CONFIG_DIR=/srv/crius/logins/crius-next" \
+         "Environment=PATH=/usr/local/lib/crius/node-v24.21.0/bin:/usr/local/bin:/usr/bin:/bin" "KillMode=mixed" "Restart=always" \
+         "OOMScoreAdjust=-500" "OOMPolicy=continue" "StandardOutput=append:/home/t-crius-next/t3/home/userdata/logs/t3code.log" "WantedBy=default.target"; do
+  /usr/bin/grep -qxF -- "$l" "$U" || { bad "unit line missing: $l" "$(cat "$U")"; continue; }
+done
+! /usr/bin/grep -qE 'EnvironmentFile|/home/crius|MemoryMax|rm -rf' "$U" && ok "unit has no EnvironmentFile, no crius path, no unsafe copied line" || bad "unit leaks" "$(cat "$U")"
+[ "$(m "$T/t3")" = "t-crius-next:t-crius-next 700" ] && [ "$(m "$TH")" = "t-crius-next:t-crius-next 700" ] && [ "$(m "$U")" = "t-crius-next:t-crius-next 644" ] \
+  && cmp -s "$CH/t3/home/runtime/versions/0.1.15/t3" "$TH/runtime/versions/0.1.15/t3" && [ -f "$TH/runtime/versions/0.1.15/client/app.js" ] \
+  && ok "runtime copied, owned by the team user, 700" || bad "runtime" "$(m "$T/t3") $(m "$TH") $(m "$U")"
+[ ! -e "$TH/service.env" ] && [ ! -e "$TH/userdata/state.db" ] && [ ! -e "$T/t3/caches" ] && [ -z "$(ls -A "$TH/runtime/versions" | /usr/bin/grep -v '^0.1.15$')" ] \
+  && ok "no crius userdata, caches, service.env or staging left" || bad "copied too much" "$(cd "$T/t3" && find . | sort | tr '\n' ' ')"
+[ "$(jq -c .providerInstances "$TH/userdata/settings.json")" = '{"claudeAgent":{"driver":"claudeAgent","displayName":"crius-next","config":{"binaryPath":"/usr/local/lib/crius/node-v24.21.0/bin/claude","homePath":"/srv/crius/logins/crius-next"}}}' ] \
+  && ok "team settings name the shared claude and the team login dir" || bad "settings" "$(cat "$TH/userdata/settings.json")"
+[ -z "$(find "$ND" ! -type l -perm -g+w)" ] && [ -z "$(find "$ND" ! -type l -perm -o+w)" ] && [ -L "$ND/bin/claude" ] && [ "$(PATH=$ND/bin:/usr/bin:/bin "$ND/bin/claude" --version)" = "2.1.0 (Claude Code)" ] \
+  && ok "node copied read-only, claude runs" || bad "node" "$(ls -lR "$ND" | head -20)"
+[ -e "$R/var/lib/systemd/linger/t-crius-next" ] && /usr/bin/grep -qx "t-crius-next --user restart t3code.service" "$DB/calls" && ok "linger on, unit started as the team user" || bad "linger/start" "$(cat "$DB/calls")"
+
+# 21: never touches crius's unit, runtime, settings or node folder
+[ "$(crius_sum)" = "$before" ] && [ -z "$(/usr/bin/grep -v '^crius --user cat t3code.service$' "$DB/calls" | /usr/bin/grep '^crius ')" ] \
+  && ! /usr/bin/grep -q '^crius ' "$DB/as" && ok "crius's t3code and files untouched (only cat)" || bad "crius touched" "$(/usr/bin/grep '^crius' "$DB/calls" "$DB/as")"
+
+# 22: a second t3 apply changes nothing and restarts nothing
+n=$(/usr/bin/grep -c restart "$DB/calls")
+out=$("$tool" t3 apply crius-next 2>&1); rc=$?
+[ $rc = 0 ] && ! printf '%s\n' "$out" | /usr/bin/grep -qE '^(made|set|put|started) ' && [ "$(/usr/bin/grep -c restart "$DB/calls")" = "$n" ] \
+  && ok "second t3 apply changes nothing" || bad "second t3 apply rc=$rc" "$out"
+
+# 23: check fails until every item is there: a stopped unit, a missing settings entry, a port not listening
+FAKE_AS=t-crius-next systemctl --user stop t3code.service
+out=$("$tool" t3 check crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"MISSING unit t3code of t-crius-next active"* ]] && [[ $out == *"MISSING port 3774 listening"* ]] && ok "t3 check fails on a stopped unit" || bad "stopped rc=$rc" "$out"
+out=$("$tool" t3 apply crius-next 2>&1); rc=$?
+[ $rc = 0 ] && [[ $out == *"started t3code of t-crius-next"* ]] && ok "t3 apply starts a stopped unit" || bad "restart rc=$rc" "$out"
+echo '{"providerInstances":{}}' > "$TH/userdata/settings.json"
+out=$("$tool" t3 check crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"MISSING $TH/userdata/settings.json"* ]] && ok "t3 check finds a missing settings entry" || bad "settings rc=$rc" "$out"
+"$tool" t3 apply crius-next >/dev/null 2>&1
+FAKE_AS=t-crius-next systemctl --user stop t3code.service
+out=$(FAKE_T3_NO_LISTEN=1 "$tool" t3 apply crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"MISSING port 3774 listening as t-crius-next"* ]] && [[ $out == *"OK      unit t3code of t-crius-next active"* ]] \
+  && ok "t3 apply fails when the server never listens" || bad "no listen rc=$rc" "$out"
+"$tool" t3 apply crius-next >/dev/null 2>&1
+
+# 24: a new port and host rewrite the unit and restart it; check with the old port then fails
+out=$("$tool" t3 apply crius-next --port 3775 --host 100.64.0.5 2>&1); rc=$?
+[ $rc = 0 ] && [[ $out == *"put     $U"* ]] && /usr/bin/grep -qx 'Environment=T3CODE_HOST=100.64.0.5' "$U" && ok "t3 apply moves to a new port and host" || bad "new port rc=$rc" "$out"
+out=$("$tool" t3 check crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"MISSING $U as apply writes it (port 3774"* ]] && ok "t3 check with other values fails" || bad "check old port rc=$rc" "$out"
+"$tool" t3 apply crius-next >/dev/null 2>&1
+
+# 25: a node folder with an absolute symlink is refused (it would point back into crius's home)
+"$tool" t3 apply other --port 3776 >/dev/null 2>&1 || bad "apply other t3" ""
+mkdir -p "$tmp/nodes/v24.22.0/bin"; cp "$CH/.nvm/versions/node/v24.21.0/bin/node" "$tmp/nodes/v24.22.0/bin/"
+ln -s "$CH/.nvm/versions/node/v24.21.0/bin/claude" "$tmp/nodes/v24.22.0/bin/claude"
+out=$("$tool" t3 apply other --port 3776 --node-dir "$tmp/nodes/v24.22.0" 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"absolute symlinks"* ]] && [ ! -e "$R/usr/local/lib/crius/node-v24.22.0" ] && ok "absolute symlink in the node folder refused" || bad "abs link rc=$rc" "$out"
+
+# 26: undo refuses a wrong-shape t3 path (another home, or t3 a symlink) and stops nothing
+cp "$DB/passwd" "$DB/passwd.keep"
+sed -i.b 's#^\(t-crius-next:x:[0-9]*:[0-9]*::\)/home/t-crius-next:#\1/home/crius:#' "$DB/passwd"
+out=$("$tool" t3 undo crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"refused: the home of t-crius-next is /home/crius"* ]] && [ -d "$CH/t3" ] && [ -e "$DB/units/t-crius-next/active" ] \
+  && ok "t3 undo refuses another home" || bad "undo home rc=$rc" "$out"
+mv "$DB/passwd.keep" "$DB/passwd"
+mv "$T/t3" "$T/t3.real"; ln -s "$CH/t3" "$T/t3"
+out=$("$tool" t3 undo crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"refused: $T/t3 is a symlink"* ]] && [ -f "$CH/t3/home/service.env" ] && [ -e "$DB/units/t-crius-next/active" ] \
+  && ok "t3 undo refuses a symlinked t3 folder" || bad "undo link rc=$rc" "$out"
+rm "$T/t3"; mv "$T/t3.real" "$T/t3"
+
+# 27: undo of one team keeps the shared node folder for the other; undo of the last removes it; the fence stays
+out=$("$tool" t3 undo crius-next 2>&1); rc=$?
+[ $rc = 0 ] && [ ! -e "$T/t3" ] && [ ! -e "$U" ] && [ ! -e "$T/.config" ] && [ ! -e "$R/var/lib/systemd/linger/t-crius-next" ] && [ ! -e "$DB/units/t-crius-next/active" ] \
+  && [ -d "$ND" ] && [[ $out == *"kept    $ND (still used by: t-other)"* ]] && ok "t3 undo removes one team's server, keeps the shared node" || bad "t3 undo one rc=$rc" "$out"
+out=$("$tool" check crius-next 2>&1); rc=$?
+[ $rc = 0 ] && ok "the fence is untouched by t3 undo" || bad "fence after t3 undo rc=$rc" "$out"
+out=$("$tool" t3 check other --port 3776 2>&1); rc=$?
+[ $rc = 0 ] && ok "the other team's server still passes" || bad "other t3 rc=$rc" "$out"
+out=$("$tool" t3 undo other 2>&1); rc=$?
+[ $rc = 0 ] && [ ! -e "$ND" ] && [ ! -e "$R/usr/local/lib/crius" ] && ok "t3 undo of the last team removes the node folder" || bad "t3 undo last rc=$rc" "$out"
+out=$("$tool" t3 undo other 2>&1); rc=$?
+[ $rc = 0 ] && [[ $out == *"absent  $R/home/t-other/t3"* ]] && ok "t3 undo again is a no-op" || bad "t3 undo again rc=$rc" "$out"
+[ "$(crius_sum)" = "$before" ] && ok "crius's files the same after all t3 runs" || bad "crius changed" ""
 
 # 16: the script itself parses, and passes shellcheck when it is installed
 bash -n "$tool" && ok "bash -n" || bad "bash -n" ""
