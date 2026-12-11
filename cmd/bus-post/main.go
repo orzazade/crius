@@ -24,6 +24,10 @@
 // names an evidence file (`evidence: <path>`) with item, sha, test, counts, exit 0, where and readback
 // (donegate.go, docs/RULES.md §1).
 //
+// A NEED-OWNER is refused unless its text, or a .md question file it names, stands alone for an owner who did not
+// follow the work: what it is about, what happened and where it came from, 1 to 3 options, a pick (ownerask.go,
+// docs/RULES.md §4).
+//
 // A recipient name with a project part is lower case: a line to quotes:P5 went unread for 2 h (quotes:lead 04:58).
 //
 // A project's table in ~/.crius/bus.toml adds the guards in guards.go: hex words must be commits, and one live run at a
@@ -215,6 +219,11 @@ func postLine(args []string, now time.Time, stderr io.Writer) int {
 	}
 	if typ == "DONE" {
 		if err := checkDoneEvidence(store.Home(), project, text, stderr); err != nil {
+			return refuse(stderr, "%v", err)
+		}
+	}
+	if typ == "NEED-OWNER" {
+		if err := checkOwnerAsk(text); err != nil {
 			return refuse(stderr, "%v", err)
 		}
 	}

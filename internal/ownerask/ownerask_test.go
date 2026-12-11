@@ -143,7 +143,7 @@ func TestMyPickNamesAnOptionAndWhy(t *testing.T) {
 }
 
 // A bus line is 300 characters at most, too short for a question that stands alone: the line names a .md file that
-// holds it (Quotes 12-12 02:25 named tickets/…/QUESTION-RETHINKBACK-NOTE.md, relative to ~/.crius/state).
+// holds it (Quotes 12-12 02:25 named tickets/…/QUESTION-….md, relative to ~/.crius/state).
 func TestAQuestionFileCanCarryTheQuestion(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -219,5 +219,73 @@ func TestAnUnclearAskUserQuestionIsNamed(t *testing.T) {
 	nopick[0].Options[0].Label = "Send it"
 	if ps := CheckAsk(nopick); !says(ps, "(Recommended)") {
 		t.Errorf("no pick: got:\n%s", Say(ps))
+	}
+}
+
+// Review of the first cut, P2-2: "I" and a lower-case "a" are words, not options.
+func TestAPickInPlainSentencesIsRead(t *testing.T) {
+	const old = "My pick: A, because the bug can hang real customer orders and the fix is small and already described."
+	for _, pick := range []string{
+		"My pick: I'd go with A, because the bug can hang real customer orders.",
+		"My pick: I recommend B, as nothing on our side changes and they may not want it.",
+	} {
+		if ps := Check(swap(t, old, pick)); ps != nil {
+			t.Errorf("%q: got:\n%s", pick, Say(ps))
+		}
+	}
+	if ps := Check(swap(t, old, "My pick: a quick fix, since the bug can hang real customer orders.")); !says(ps, "My pick:", "name") {
+		t.Errorf("a lower-case a: got:\n%s", Say(ps))
+	}
+}
+
+// Review P2-4: label words inside the background do not take the parts from the labelled lines below.
+func TestLabelWordsInsideTheBackgroundAreNotParts(t *testing.T) {
+	q := swap(t, "Writing the order failed.", "Writing the order failed. We see two options: send or not. The reviewer's recommendation: retry.")
+	if ps := Check(q); ps != nil {
+		t.Fatalf("got:\n%s", Say(ps))
+	}
+}
+
+// Review P3: a heading with more after the label, a curly apostrophe, a bold mark with a dash, "(recommended)".
+func TestLooserLabelsAndMarks(t *testing.T) {
+	q := swap(t, "What it is about:", "What it’s about:")
+	q = strings.Replace(q, "Options:", "## Options (pick one)", 1)
+	q = strings.NewReplacer("\nA. ", "\n**A** — ", "\nB. ", "\n**B** — ", "\nC. ", "\n**C** — ").Replace(q)
+	if ps := Check(q); ps != nil {
+		t.Fatalf("got:\n%s", Say(ps))
+	}
+	if ps := Check(swap(t, "My pick:", "## Pick up the pieces\nMy pick:")); ps != nil {
+		t.Fatalf("a heading that only starts with a label word: got:\n%s", Say(ps))
+	}
+	low := goodAsk()
+	low[0].Options[0].Label = "Send it (recommended)"
+	if ps := CheckAsk(low); ps != nil {
+		t.Fatalf("lower-case recommended: got:\n%s", Say(ps))
+	}
+}
+
+// Review P2-3: a text that names a .md file which is missing or thin still says which of its own parts are missing.
+func TestANamedFileDoesNotHideTheTextsOwnGaps(t *testing.T) {
+	ps := CheckWithFile("Merge plan (MERGE-LIST.md): 9 PRs conflict in a chain. Q11: A prepare all now (pick); B one at a time.", []string{t.TempDir()})
+	if !says(ps, "MERGE-LIST.md", "not found") || !says(ps, "What it is about:", "missing") || !says(ps, "My pick:", "missing") {
+		t.Fatalf("got:\n%s", Say(ps))
+	}
+}
+
+func TestParseGivesThePartsAndThePick(t *testing.T) {
+	p := Parse(fixture(t, "good-question.md"))
+	if p.Pick != "A" || len(p.Choices) != 3 || p.Choices[1].Mark != "B" || !strings.HasPrefix(p.Choices[1].Text, "Do not send.") ||
+		!strings.HasPrefix(p.About, "placing orders.") || !strings.Contains(p.Happened, "row53-img0.png") || strings.Contains(p.About, "\n") {
+		t.Fatalf("%+v", p)
+	}
+}
+
+// Bulleted options ("- A. …") keep no stray dash of the next bullet (review round 2, P3).
+func TestBulletedChoicesHaveNoStrayDash(t *testing.T) {
+	q := strings.NewReplacer("\nA. ", "\n- A. ", "\nB. ", "\n- B. ", "\nC. ", "\n- C. ").Replace(fixture(t, "good-question.md"))
+	for _, c := range Parse(q).Choices {
+		if strings.HasSuffix(c.Text, "-") {
+			t.Errorf("%s: %q", c.Mark, c.Text)
+		}
 	}
 }

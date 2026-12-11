@@ -33,6 +33,7 @@ import (
 	"github.com/orzazade/crius/internal/digest"
 	"github.com/orzazade/crius/internal/ingest"
 	"github.com/orzazade/crius/internal/needref"
+	"github.com/orzazade/crius/internal/ownerask"
 	"github.com/orzazade/crius/internal/ownerqueue"
 	"github.com/orzazade/crius/internal/store"
 )
@@ -169,7 +170,7 @@ func run(home string, now time.Time, args []string, out io.Writer) error {
 		cards := []Card{}
 		for _, r := range q.OpenRows() {
 			if r.Carded == "" {
-				cards = append(cards, card(r))
+				cards = append(cards, card(r, []string{home, filepath.Join(home, "state")}))
 			}
 		}
 		return json.NewEncoder(out).Encode(cards)
@@ -356,6 +357,10 @@ type Card struct {
 	Options  []Option `json:"options"`
 	Unblocks string   `json:"unblocks,omitempty"`
 	Answer   string   `json:"answer"`
+	// QuestionFile is the .md question file the row's line names when no question that stands alone was found on this
+	// machine (a Legion ticket folder is not pulled to the Mac): read it where the asker runs and ask with its parts, as
+	// crius-hook denies this card's short question (docs/RULES.md §4).
+	QuestionFile string `json:"questionFile,omitempty"`
 }
 
 // Option is one button of a card.
@@ -364,10 +369,19 @@ type Option struct {
 	Description string `json:"description,omitempty"`
 }
 
-// card shapes r: an option naming itself "recommended" or "my pick" goes first, then the others in their order, at
-// most 4. A row with fewer than 2 options asks something to do, so it gets "Done" (it is done) and "Not now" (the row
-// stays open); the session's free-text answer covers anything else.
-func card(r ownerqueue.Row) Card {
+// card shapes r. A row whose line names a .md question file that stands alone (docs/RULES.md §4; bus-post requires one
+// for a NEED-OWNER), found as given or in dirs, is carded from that file (fileCard), so the AskUserQuestion it becomes
+// passes crius-hook's check. Else an option naming itself "recommended" or "my pick" goes first, then the others in
+// their order, at most 4. A row with fewer than 2 options asks something to do, so it gets "Done" (it is done) and
+// "Not now" (the row stays open); the session's free-text answer covers anything else.
+func card(r ownerqueue.Row, dirs []string) Card {
+	if c, ok := fileCard(r, dirs); ok {
+		return c
+	}
+	var named string
+	if n := ownerask.Named(r.Line + "\n" + r.Do); len(n) > 0 {
+		named = n[0]
+	}
 	q := r.From + " asks: " + r.Title
 	if r.Do != "" && r.Do != r.Title {
 		q = r.From + " asks: " + r.Do
@@ -392,16 +406,16 @@ func card(r ownerqueue.Row) Card {
 	}
 	switch len(opts) {
 	case 0:
-		opts = []Option{{"Done", "it is done: the row closes"}, {"Not now", "the row stays open"}}
+		opts = []Option{{"Done", doneSays}, {"Not now", notNowSays}}
 	case 1:
-		opts = append(opts, Option{"Not now", "the row stays open"})
+		opts = append(opts, Option{"Not now", notNowSays})
 	}
 	h := []rune(r.From)
 	if len(h) > 12 {
 		h = h[:12]
 	}
 	return Card{ID: r.ID, Question: q, Header: string(h), Options: opts, Unblocks: r.Unblocks,
-		Answer: "crius-queue answer " + r.ID + " <label or text>"}
+		Answer: "crius-queue answer " + r.ID + " <label or text>", QuestionFile: named}
 }
 
 // untold names each repeat whose asker was not told the earlier answer, or may not have been ("telling": the save after

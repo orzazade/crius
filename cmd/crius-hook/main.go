@@ -6,7 +6,9 @@
 // It must never get in the session's way: it prints nothing on stdout (Claude Code would put it in the model's
 // context), and it exits 0 on its own errors (exit 2 would block the prompt or the tool). The two exceptions are a
 // PreToolUse write into the bus folder itself: it prints Claude Code's deny JSON naming bus-post (busguard.go); and,
-// while $CRIUS_HOME/state/guard.on exists, a destructive Bash command the owner has not allowed once (guardhook.go). Its errors go to
+// while $CRIUS_HOME/state/guard.on exists, a destructive Bash command the owner has not allowed once (guardhook.go); and a
+// question to the owner that does not stand alone (docs/RULES.md §4, ownerask.go): an AskUserQuestion is denied, and a
+// turn that ends on ❓ is sent back once with exit 2 and the missing parts on stderr. Its errors go to
 // ~/.crius/logs/crius-hook.log, which wakewatch reads, or to stderr when that log cannot be written.
 package main
 
@@ -29,11 +31,13 @@ import (
 
 func main() {
 	at := time.Now() // the event's time, before any slow read: one drain applies its queued events in this order
+	code := 0        // 2 only to send a turn back (ownerask.go)
 	defer func() {
 		if r := recover(); r != nil {
 			fail(fmt.Errorf("panic: %v", r))
+			code = 0
 		}
-		os.Exit(0)
+		os.Exit(code)
 	}()
 	var in sessionstate.Input
 	raw, err := io.ReadAll(os.Stdin)
@@ -54,6 +58,12 @@ func main() {
 		if err != nil {
 			fail(err)
 		}
+		// An AskUserQuestion the owner cannot read alone (ownerask.go).
+		if in.ToolName == "AskUserQuestion" {
+			if _, err := denyUnclearAsk(raw); err != nil {
+				fail(err)
+			}
+		}
 		// The second refusal: a destructive command the owner has not allowed once (guardhook.go), while the guard is on.
 		if !denied {
 			if _, err := denyDestructive(raw, in.SessionID, in.ToolName, in.Cwd, at); err != nil {
@@ -63,6 +73,18 @@ func main() {
 	}
 	if err := record(in, at); err != nil {
 		fail(err) // each error names its event: this process may apply others' events too
+	}
+	// A turn that ends on ❓ with a question the owner cannot read alone goes back once (ownerask.go); a subagent's turn
+	// ends to its parent, not the owner.
+	if in.Event == "Stop" && in.AgentID == "" {
+		why, err := checkStop(raw, in, at)
+		if err != nil {
+			fail(err)
+		}
+		if why != "" {
+			fmt.Fprint(os.Stderr, why)
+			code = 2
+		}
 	}
 	// Ended sessions' files would stay forever: each start prunes them, after its own lock has gone. Prune holds a
 	// session's lock without applying its queue, and a hook killed while it held one leaves its queue: each start then

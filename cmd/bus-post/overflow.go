@@ -38,7 +38,7 @@ import (
 // strictTypes are refused over the limit (see above).
 var strictTypes = map[string]string{
 	"VERIFIED":   "its sha and run log are read from the whole text",
-	"NEED-OWNER": "the owner queue builds its row and option buttons from the whole text",
+	"NEED-OWNER": "the owner queue builds its row and option buttons from the whole text; put the whole question in a .md file and name its path",
 	"LEARNED":    "the playbook takes the whole text as the lesson",
 }
 

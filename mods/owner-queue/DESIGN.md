@@ -78,7 +78,10 @@ needs your call."
 - **Cards in T3**: one Crius session in T3 runs `crius-queue cards --json`: the open rows not carded yet, each
   `{id, question, header, options: [{label, description}], unblocks, answer}`. `question` stands alone (who asks,
   what, what it unblocks), `header` is the project cut to 12 runes, `options` are 2 to 4 with one saying
-  "recommended" or "my pick" first; a row with fewer than 2 gets `Done` and `Not now`. The session calls
+  "recommended" or "my pick" first; a row with fewer than 2 gets `Done` and `Not now`. A row whose line names a .md
+  question file that stands alone (docs/RULES.md §4) is carded from that file: its parts as the question, its choices as
+  options, the pick marked "(Recommended)". crius-hook denies an AskUserQuestion that does not stand alone, so a card
+  whose `questionFile` is set (the file is on the asker's machine, not this one) is asked only after reading that file. The session calls
   AskUserQuestion with those fields, then `crius-queue carded <id>` so no card is asked twice (a second `carded`
   changes nothing and says when it was carded). It records the pick with `crius-queue answer <id> <label or text>`;
   `Not now` records nothing, so the row stays open. The asking worker parks its item and moves on; the answer reaches
