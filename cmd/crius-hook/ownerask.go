@@ -43,8 +43,8 @@ func checkStop(raw []byte, in sessionstate.Input, at time.Time) (string, error) 
 			return "", fmt.Errorf("Stop %s: the reply was not checked: %w", in.SessionID, err)
 		}
 	}
-	if ownerqueue.Status(reply) != "❓" {
-		return "", nil
+	if ownerqueue.Status(reply) != "❓" || !strings.Contains(lastLine(reply), "❓") {
+		return "", nil // a turn that ends on ❓ has it on its last line; one only named in the text asks nothing (12-12)
 	}
 	home := store.Home()
 	ps := ownerask.CheckWithFile(reply, []string{in.Cwd, home, filepath.Join(home, "state")})
@@ -74,6 +74,12 @@ func alertUnclear(home string, in sessionstate.Input, ps []ownerask.Problem, at 
 	text := fmt.Sprintf("session %s (%s%s) ended its turn on ❓ with a question the owner cannot read alone, after one "+
 		"rewrite (RULES §4); first gap: %s", in.SessionID, who, in.Cwd, ps[0])
 	return watchdog.PostOn(home, log, "ALERT", "crius:hook", "crius:lead", at, text)
+}
+
+// lastLine gives the last line of s that holds more than spaces.
+func lastLine(s string) string {
+	ls := strings.Split(strings.TrimRight(s, " \t\r\n"), "\n")
+	return ls[len(ls)-1]
 }
 
 // tailMax is how much of a transcript's end lastReply reads: the last reply is near the end.

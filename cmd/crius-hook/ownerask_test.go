@@ -162,3 +162,16 @@ func TestAClearAskUserQuestionPasses(t *testing.T) {
 		t.Fatalf("stdout %q", out)
 	}
 }
+
+// A reply that only mentions ❓ (a report about this check, 12-12) ends on its last line, not on that mention: it is
+// not sent back. A ❓ on the last line still is.
+func TestAReplyThatOnlyMentionsTheAskEmojiStops(t *testing.T) {
+	w := newWorld(t)
+	reply := "Live proof: the real Stop input (\"probe done ❓\") gave exit 2.\n\nAll three boxes are done."
+	if rc, out, errs := hookRun(t, w.env(), stopInput(t, map[string]any{"last_assistant_message": reply})); rc != 0 || out != "" || errs != "" {
+		t.Fatalf("rc=%d stdout=%q stderr=%q", rc, out, errs)
+	}
+	if rc, _, _ := hookRun(t, w.env(), stopInput(t, map[string]any{"last_assistant_message": "Q9: A or B? ❓"})); rc != 2 {
+		t.Fatalf("a ❓ on the last line: rc=%d", rc)
+	}
+}
