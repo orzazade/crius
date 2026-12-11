@@ -640,3 +640,38 @@ func TestOverlapJobRunsAllEveryTenMinutes(t *testing.T) {
 		t.Fatalf("%+v", job)
 	}
 }
+
+// Escape 12-11 (QA rows 53-58 on 97775 unseen for 4 hours): the QA comment watch runs every 10 min, and its PATH has az
+// (it reads the work items' comments with it): without az every run fails.
+func TestQAWatchJobRunsEveryTenMinutesWithAz(t *testing.T) {
+	in, err := os.ReadFile("space.scifilab.crius.qa-watch.plist.in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plist := filepath.Join(t.TempDir(), "p.plist")
+	if err := os.WriteFile(plist, []byte(strings.ReplaceAll(string(in), "@HOME@", "/Users/x")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("plutil", "-convert", "json", "-o", "-", plist).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job struct {
+		Label                string
+		ProgramArguments     []string
+		StartInterval        int
+		EnvironmentVariables map[string]string
+		StandardOutPath      string
+		StandardErrorPath    string
+	}
+	if err := json.Unmarshal(out, &job); err != nil {
+		t.Fatal(err)
+	}
+	if job.Label != "space.scifilab.crius.qa-watch" || job.StartInterval != 600 ||
+		!reflect.DeepEqual(job.ProgramArguments, []string{"/Users/x/.crius/bin/crius-qa-watch"}) ||
+		!slices.Contains(strings.Split(job.EnvironmentVariables["PATH"], ":"), "/opt/homebrew/bin") ||
+		job.EnvironmentVariables["HOME"] != "/Users/x" ||
+		job.StandardOutPath != "/Users/x/.crius/logs/qa-watch.log" || job.StandardErrorPath != job.StandardOutPath {
+		t.Fatalf("%+v", job)
+	}
+}
