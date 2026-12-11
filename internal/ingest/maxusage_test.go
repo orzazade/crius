@@ -258,7 +258,7 @@ func usageReply(five string) []byte {
 		`"extra_usage":{"is_enabled":false}}`)
 }
 
-// 12-11: five_hour_pct was NULL in every quota row since 12-04 and crius-rec quota said FiveKnown false. The usage read
+// 12-11: five_hour_pct was NULL in every quota row since 11-05 20:03Z and crius-rec quota said FiveKnown false. The usage read
 // files a five-hour window whenever the reply has one, through the real parser, into the row and the login's report;
 // a reply whose five_hour is null (every live reply of 12-11, max1 and max3) leaves the 5-hour share unknown, never 0.
 func TestAUsageReplyWithAFiveHourWindowFillsTheFiveHourShare(t *testing.T) {
