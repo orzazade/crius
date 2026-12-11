@@ -271,6 +271,9 @@ t3_source() {
   line=$(printf '%s\n' "$cu" | sed -n 's/^ExecStart=//p' | sed '/^$/d' | tail -n 1)
   bin=${line%% *}; t3args=""
   [ "$bin" = "$line" ] || t3args=${line#* }
+  # T3's own background service starts through an internal launcher that runs `t3 serve` ("The background service
+  # runs this too", t3 serve --help) and needs launcher state the team does not get; the team's unit runs serve.
+  [ "$t3args" = "__service-launcher" ] && t3args=serve
   bin=${bin/#%h//home/$host}
   if [[ $bin =~ ^/home/$host/t3/home/runtime/versions/([0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*)/t3$ ]]; then v=${BASH_REMATCH[1]}
   else echo "the $host t3code ExecStart is '$line'; want /home/$host/t3/home/runtime/versions/<v>/t3 ..." >&2; return 1; fi

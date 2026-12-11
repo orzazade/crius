@@ -510,6 +510,16 @@ out=$("$tool" t3 apply crius-next --node-dir nodes/v24.21.0 2>&1); rc=$?
 plain=$(awk '/^# ---- t3:/{on=1} /^cmd=\$\{1:-\}/{on=0} on' "$tool" | /usr/bin/grep -nE '\[ (! )?-[LdefOrwx] "\$(1|p|t3dir|t3home|settings|unitf|unitdir|dst|stage)[/"]')
 [ -z "$plain" ] && ok "t3 stage tests team paths with sudo test only" || bad "plain test on a team path" "$plain"
 
+# 16b: Legion's real crius unit starts T3 through its internal launcher (`t3 __service-launcher`, absolute path,
+# T3_BOOT_SERVICE_UNIT set). The team's unit runs `t3 serve` (what the launcher runs) and copies no launcher env.
+t3reset
+sed -i -e 's|^ExecStart=.*|ExecStart=/home/crius/t3/home/runtime/versions/0.1.15/t3 __service-launcher|' "$DB/crius-unit"
+printf '%s\n' 'Environment=T3_BOOT_SERVICE_UNIT=t3code.service' >> "$DB/crius-unit"
+out=$("$tool" t3 apply crius-next 2>&1); rc=$?
+[ $rc = 0 ] && /usr/bin/grep -qxF "ExecStart=/home/t-crius-next/t3/home/runtime/versions/0.1.15/t3 serve" "$U" \
+  && ! /usr/bin/grep -q -e '__service-launcher' -e 'T3_BOOT_SERVICE_UNIT' "$U" \
+  && ok "a crius unit on the service launcher gives the team a serve unit" || bad "launcher rc=$rc" "$out $(cat "$U" 2>/dev/null)"
+
 # 16: the script itself parses, and passes shellcheck when it is installed
 bash -n "$tool" && ok "bash -n" || bad "bash -n" ""
 if command -v shellcheck >/dev/null; then
