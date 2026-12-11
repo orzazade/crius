@@ -117,3 +117,15 @@ Details: [docs/MEMORY-AND-MEASUREMENT.md](MEMORY-AND-MEASUREMENT.md) §7b, `~/.c
    "Next I'll do X" followed by ✅ is an idle lead. End a turn only on ❓ (owner needed, with the question) or ⏳
    (own background work running, named). ✅ is only for a finished goal. Crius's bus watch flags a lead that stops
    on ✅ (IDLE) and sends it back to its next milestone.
+
+## 4. Asking the owner (owner, 2026-12-12)
+
+The owner joins only when asked and did not follow the work. Every question or report to him (chat, AskUserQuestion,
+NEED-OWNER note) stands alone, written for a 12-year-old who was not there:
+1. **What this is about**, in plain words: the feature or screen, never a row number, PR, sha or ticket id alone.
+2. **What happened and why it needs him**: one or two lines of background; where it came from (who asked, which
+   ticket or comment, a screenshot path when it is about a screen).
+3. **The choice**: at most 3 options, each with what it changes for users and what it costs (time, risk).
+4. **Your pick** and why, in one line.
+Owner words: "whenever it needs to ask me a question it should be well explained like it explains someone 12 yrs
+old and not was there, clear explanation, source and what is expected decision".
