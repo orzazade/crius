@@ -520,6 +520,20 @@ out=$("$tool" t3 apply crius-next 2>&1); rc=$?
   && ! /usr/bin/grep -q -e '__service-launcher' -e 'T3_BOOT_SERVICE_UNIT' "$U" \
   && ok "a crius unit on the service launcher gives the team a serve unit" || bad "launcher rc=$rc" "$out $(cat "$U" 2>/dev/null)"
 
+# 16c: crius-t3 (crius-host) runs $HOME/.t3/bin/t3 as the team user, as on the Mac. apply puts a launcher there that
+# points the CLI at the team's own T3 home and runtime; check needs it; undo removes it.
+t3reset
+CLI=$T/.t3/bin/t3
+want_cli=$(printf '%s\n' '#!/bin/sh' 'T3CODE_HOME=/home/t-crius-next/t3/home; export T3CODE_HOME' 'PATH=/usr/local/lib/crius/node-v24.21.0/bin:/usr/local/bin:/usr/bin:/bin; export PATH' 'exec /home/t-crius-next/t3/home/runtime/versions/0.1.15/t3 "$@"')
+out=$("$tool" t3 apply crius-next 2>&1); rc=$?
+[ $rc = 0 ] && [ "$(cat "$CLI" 2>/dev/null)" = "$want_cli" ] && [ "$(m "$CLI")" = "t-crius-next:t-crius-next 700" ] \
+  && [[ $out == *"OK      $CLI"* ]] && ok "t3 apply puts the team's t3 launcher where crius-t3 looks" || bad "cli rc=$rc" "$out | $(cat "$CLI" 2>/dev/null) | $(m "$CLI")"
+echo 'exec /bin/sh' > "$CLI"
+out=$("$tool" t3 check crius-next 2>&1); rc=$?
+[ $rc = 1 ] && [[ $out == *"MISSING $CLI"* ]] && ok "t3 check fails on a changed launcher" || bad "cli check rc=$rc" "$out"
+out=$("$tool" t3 undo crius-next 2>&1); rc=$?
+[ $rc = 0 ] && [ ! -e "$CLI" ] && [ ! -e "$T/.t3" ] && ok "t3 undo removes the launcher and its folders" || bad "cli undo rc=$rc" "$out"
+
 # 16: the script itself parses, and passes shellcheck when it is installed
 bash -n "$tool" && ok "bash -n" || bad "bash -n" ""
 if command -v shellcheck >/dev/null; then

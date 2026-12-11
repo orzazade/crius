@@ -256,10 +256,17 @@ t3_paths() {
   unitdir=$root/home/$u/.config/systemd/user
   unitf=$unitdir/t3code.service
   settings=$t3home/userdata/settings.json
+  clidir=$root/home/$u/.t3/bin
+  cli=$clidir/t3
   rt=/run/user/$uid
 }
 
 as_team() { sudo -u "$u" -- "$@"; }
+
+# t3_cli_text <team>: the launcher crius-t3 runs as $HOME/.t3/bin/t3 (the Mac layout): the team's T3 home and runtime
+t3_cli_text() {
+  printf '%s\n' '#!/bin/sh' "T3CODE_HOME=/home/t-$1/t3/home; export T3CODE_HOME" "PATH=$(t3_nodedir)/bin:/usr/local/bin:/usr/bin:/bin; export PATH" "exec /home/t-$1/t3/home/runtime/versions/$v/t3 \"\$@\""
+}
 tctl() { sudo -u "$u" -- env XDG_RUNTIME_DIR="$rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus" systemctl --user "$@"; }
 
 # t3_source: reads the crius user's t3code unit and T3 settings (as crius) and sets v (T3 runtime version), srcver
@@ -392,6 +399,9 @@ t3_check() {
     item MISSING "runtime, node, settings and unit (need $host's t3code to compare)"
   fi
 
+  if [ $ok_src = 1 ] && ! sudo test -L "$cli" && [ "$(as_team cat -- "$cli" 2>/dev/null || true)" = "$(t3_cli_text "$team")" ] && [ "$(meta "$cli" 2>/dev/null)" = "$u:$u 700" ]; then
+    item OK "$cli"
+  else item MISSING "$cli: the launcher crius-t3 runs ($u:$u 700)"; fi
   if [ -e "$root/var/lib/systemd/linger/$u" ]; then item OK "linger for $u"; else item MISSING "linger for $u"; fi
   if [ "$(tctl is-enabled t3code.service 2>/dev/null || true)" = enabled ]; then item OK "unit t3code of $u enabled"; else item MISSING "unit t3code of $u enabled"; fi
   if [ "$(tctl is-active t3code.service 2>/dev/null || true)" = active ]; then item OK "unit t3code of $u active"; else item MISSING "unit t3code of $u active"; fi
@@ -489,6 +499,18 @@ t3_apply() {
     echo "put     $unitf"; changed=1
   fi
 
+  # 4b. the launcher crius-t3 runs as $HOME/.t3/bin/t3, written by the team user
+  for p in "${clidir%/bin}" "$clidir"; do t3_mkdir_team "$p"; done
+  want=$(t3_cli_text "$team")
+  if ! sudo test -L "$cli" && [ "$(as_team cat -- "$cli" 2>/dev/null || true)" = "$want" ] && [ "$(meta "$cli")" = "$u:$u 700" ]; then echo "ok      $cli"
+  else
+    if sudo test -L "$cli"; then die "$cli is a symlink; not following it"; fi
+    printf '%s\n' "$want" | as_team tee -- "$cli.new" >/dev/null
+    as_team mv -f -- "$cli.new" "$cli"
+    as_team chmod -- 0700 "$cli"
+    echo "put     $cli"
+  fi
+
   # 5. linger, so the team user's manager runs without a login; then start the unit
   if [ -e "$root/var/lib/systemd/linger/$u" ]; then echo "ok      linger $u"
   else sudo loginctl enable-linger "$u"; echo "set     linger $u"; fi
@@ -532,6 +554,10 @@ t3_undo() {
   if [ -e "$root/var/lib/systemd/linger/$u" ]; then sudo loginctl disable-linger "$u"; echo "removed linger $u"
   else echo "absent  linger $u"; fi
 
+  if sudo test -L "$cli" || sudo test -e "$cli"; then as_team rm -f -- "$cli"; echo "removed $cli"; else echo "absent  $cli"; fi
+  for p in "$clidir" "${clidir%/bin}"; do
+    if sudo test -d "$p" && ! sudo test -L "$p"; then as_team rmdir -- "$p" 2>/dev/null || true; fi
+  done
   if sudo test -d "$t3dir"; then as_team rm -rf -- "$t3dir"; echo "removed $t3dir"; else echo "absent  $t3dir"; fi
 
   if [[ $nd =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
