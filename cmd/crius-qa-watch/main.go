@@ -182,7 +182,8 @@ func (w *watch) item(it item, me string, seen map[string]map[int64]bool) bool {
 			ids[c.ID], changed = true, true
 			continue
 		}
-		text := fmt.Sprintf("new QA comment %s#%d by %s: %s", it.wi, c.ID, c.CreatedBy.DisplayName, cut(plain(c.Text), snippet))
+		text := fmt.Sprintf("new QA comment %s#%d by %s: %s", it.wi, c.ID, c.CreatedBy.DisplayName,
+			shortHex(cut(plain(c.Text), snippet)))
 		if w.dry {
 			fmt.Fprintf(w.out, "would post NEED %s:lead: %s\n", it.team, text)
 			continue
@@ -221,6 +222,7 @@ func (w *watch) list(it item, cs []comment, me string, ids map[int64]bool) {
 type comment struct {
 	ID          int64  `json:"id"`
 	Text        string `json:"text"`
+	IsDeleted   bool   `json:"isDeleted"`
 	CreatedDate string `json:"createdDate"`
 	CreatedBy   struct {
 		DisplayName string `json:"displayName"`
@@ -245,7 +247,7 @@ func (w *watch) comments(wi string) ([]comment, error) {
 		if page == 50 {
 			return nil, errors.New("comments: more than 50 pages")
 		}
-		q := []string{"$top=200"}
+		q := []string{"$top=200", "includeDeleted=true"} // deleted ones too, so the count holds whatever totalCount counts
 		if token != "" {
 			q = append(q, "continuationToken="+token)
 		}
@@ -269,9 +271,10 @@ func (w *watch) comments(wi string) ([]comment, error) {
 			break
 		}
 	}
-	if len(all) != total {
+	if len(all) < total {
 		return nil, fmt.Errorf("read %d comments of %d", len(all), total)
 	}
+	all = slices.DeleteFunc(all, func(c comment) bool { return c.IsDeleted })
 	slices.SortFunc(all, func(a, b comment) int { return cmp.Compare(a.ID, b.ID) })
 	return all, nil
 }
@@ -287,11 +290,19 @@ func (w *watch) azOut(args ...string) (string, error) {
 	return strings.TrimSpace(string(b)), err
 }
 
-// realAz runs az; its error carries az's stderr on one line.
+// azBin is the az the job runs. Tests replace it.
+var azBin = "az"
+
+// realAz runs az; its error carries az's stderr on one line. At the time limit its whole process group goes: Homebrew's
+// az is a bash script that starts python without exec, so killing bash alone leaves python holding the pipe and the run
+// (and its lock) hangs with no ALERT.
 func realAz(ctx context.Context, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "az", args...)
+	cmd := exec.CommandContext(ctx, azBin, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("%v: %s", err, strings.Join(strings.Fields(stderr.String()), " "))
@@ -304,6 +315,23 @@ var tag = regexp.MustCompile(`<[^>]*>`)
 // plain is a comment's HTML as text: tags gone, entities decoded, white space collapsed.
 func plain(s string) string {
 	return strings.Join(strings.Fields(html.UnescapeString(tag.ReplaceAllString(s, " "))), " ")
+}
+
+var (
+	busWord   = regexp.MustCompile(`[0-9A-Za-z_-]+`)
+	guardWord = regexp.MustCompile(`^[0-9a-f]{8,40}$`)
+)
+
+// shortHex cuts each word of QA's text that bus-post's hex guard would test as a commit (8-40 lower-case hex with a
+// letter: an image tag, a short id) to its first 7 and "…". On a team bus with the guard such a word is no commit and the
+// line is refused; SAY_NOT_SHA cannot help there, as it does not travel through an ssh wrapper (bus-post-legion).
+func shortHex(s string) string {
+	return busWord.ReplaceAllStringFunc(s, func(w string) string {
+		if guardWord.MatchString(w) && strings.ContainsAny(w, "abcdef") {
+			return w[:7] + "…"
+		}
+		return w
+	})
 }
 
 func cut(s string, n int) string {

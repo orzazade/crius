@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +51,9 @@ type rig struct {
 	comments map[string][]fakeComment
 	fail     map[string]error // work item -> the error its comments read gives
 	calls    [][]string
+	pageSize int            // comments per page (0: one page)
+	short    int            // how many more comments totalCount says than there are
+	deleted  map[int64]bool // comment ids the API marks deleted
 }
 
 func newRig(t *testing.T) *rig {
@@ -72,7 +76,7 @@ func newRig(t *testing.T) *rig {
 	}
 	testutil.Write(t, filepath.Join(home, "state", "qa-watch.tsv"), "# work items handed to QA\n\nqademo 97775\n")
 	return &rig{home: home, now: time.Date(2026, 12, 11, 18, 30, 0, 0, time.Local), me: "Owner@Example.com",
-		comments: map[string][]fakeComment{}, fail: map[string]error{}}
+		comments: map[string][]fakeComment{}, fail: map[string]error{}, deleted: map[int64]bool{}}
 }
 
 func (r *rig) az(_ context.Context, args ...string) ([]byte, error) {
@@ -93,10 +97,17 @@ func (r *rig) az(_ context.Context, args ...string) ([]byte, error) {
 		return []byte("Demo Project\n"), nil
 	case strings.HasPrefix(j, "devops invoke"):
 		var wi string
+		start := 0
 		for _, a := range args {
 			if v, ok := strings.CutPrefix(a, "workItemId="); ok {
 				wi = v
 			}
+			if v, ok := strings.CutPrefix(a, "continuationToken=p"); ok {
+				start, _ = strconv.Atoi(v)
+			}
+		}
+		if !slices.Contains(args, "project=Demo Project") || !slices.Contains(args, "includeDeleted=true") {
+			panic("comments read without the project or deleted ones: " + j)
 		}
 		if err := r.fail[wi]; err != nil {
 			return nil, err
@@ -108,17 +119,24 @@ func (r *rig) az(_ context.Context, args ...string) ([]byte, error) {
 		type c struct {
 			ID          int64  `json:"id"`
 			Text        string `json:"text"`
+			IsDeleted   bool   `json:"isDeleted,omitempty"`
 			CreatedDate string `json:"createdDate"`
 			CreatedBy   by     `json:"createdBy"`
 		}
 		page := struct {
-			TotalCount int `json:"totalCount"`
-			Comments   []c `json:"comments"`
-		}{Comments: []c{}}
-		for _, x := range r.comments[wi] {
-			page.Comments = append(page.Comments, c{x.id, x.text, "2026-12-11T18:19:00Z", by{x.name, x.email}})
+			TotalCount        int    `json:"totalCount"`
+			ContinuationToken string `json:"continuationToken,omitempty"`
+			Comments          []c    `json:"comments"`
+		}{Comments: []c{}, TotalCount: len(r.comments[wi]) + r.short}
+		all := r.comments[wi]
+		end := len(all)
+		if r.pageSize > 0 && start+r.pageSize < end {
+			end = start + r.pageSize
+			page.ContinuationToken = "p" + strconv.Itoa(end)
 		}
-		page.TotalCount = len(page.Comments)
+		for _, x := range all[start:end] {
+			page.Comments = append(page.Comments, c{x.id, x.text, r.deleted[x.id], "2026-12-11T18:19:00Z", by{x.name, x.email}})
+		}
 		return json.Marshal(page)
 	}
 	panic("unexpected az call: " + j)
@@ -336,5 +354,104 @@ func TestAConfiguredBusIsUsed(t *testing.T) {
 	}
 	if b := testutil.Read(t, far); !strings.Contains(b, "NEED crius:qa-watch -> qademo:lead — new QA comment 97775#101") {
 		t.Fatalf("far log: %q", b)
+	}
+}
+
+// Review P1: Homebrew's az is a bash script that starts python without exec. At the time limit the whole group goes, so
+// a hung az cannot hold the run (and its lock) for good with no ALERT.
+func TestAHungAzIsStoppedAtItsTimeLimit(t *testing.T) {
+	fake := filepath.Join(t.TempDir(), "az")
+	testutil.Write(t, fake, "#!/bin/bash\nsleep 20\necho late\n")
+	if err := os.Chmod(fake, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := azBin
+	azBin = fake
+	t.Cleanup(func() { azBin = old })
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := realAz(ctx, "account", "show")
+	if took := time.Since(start); err == nil || took > 10*time.Second {
+		t.Fatalf("a hung az held the run %v (err %v)", took.Round(time.Second), err)
+	}
+}
+
+// Review P2: the Quotes bus on the Legion has bus-post's hex guard, and SAY_NOT_SHA does not travel through the ssh
+// wrapper. A hex word in QA's text (an image tag) is cut below the guard, so the line is taken and the comment seen.
+func TestAHexWordInTheCommentDoesNotStopTheLine(t *testing.T) {
+	r := newRig(t)
+	repo := testutil.GitRepo(t, filepath.Join(t.TempDir(), "repo"))
+	testutil.Write(t, filepath.Join(r.home, "bus.toml"), "[projects.qademo]\nsha_repos = [\""+repo+"\"]\n")
+	wrap := filepath.Join(r.home, "bin", "bus-post-far") // like bus-post-legion: no environment reaches the far bus-post
+	testutil.Write(t, wrap, "#!/bin/sh\nexec /usr/bin/env -u SAY_NOT_SHA "+busPost+" \"$@\"\n")
+	if err := os.Chmod(wrap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(r.home, "bus", "qademo.log")
+	testutil.Write(t, filepath.Join(r.home, "state", "qa-watch.tsv"), "qademo 97775 "+wrap+" "+log+"\n")
+	r.comments["97775"] = []fakeComment{{100, qa, qaMail, "old"}}
+	r.run(t)
+	r.comments["97775"] = append(r.comments["97775"], fakeComment{101, qa, qaMail, "image 3f9a2b1cde77 still shows row 53"})
+	if out, err := r.run(t); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got := r.lines(t, "qademo.log"); len(got) != 1 || !strings.HasSuffix(got[0], ": image 3f9a2b1… still shows row 53") {
+		t.Fatalf("qademo.log: %q", got)
+	}
+}
+
+// Comments on several pages are all read (continuationToken); a deleted comment is not posted and does not break the
+// count; a read that ends short of totalCount is loud and marks nothing.
+func TestEveryPageIsReadAndAShortReadIsLoud(t *testing.T) {
+	r := newRig(t)
+	r.pageSize = 2
+	r.comments["97775"] = []fakeComment{{100, qa, qaMail, "a"}, {101, qa, qaMail, "b"}, {102, qa, qaMail, "c"}}
+	r.run(t)
+	r.comments["97775"] = append(r.comments["97775"], fakeComment{103, qa, qaMail, "gone"}, fakeComment{104, qa, qaMail, "on page three"})
+	r.deleted[103] = true
+	if out, err := r.run(t); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got := r.lines(t, "qademo.log"); len(got) != 1 || !strings.Contains(got[0], "97775#104 by "+qa+": on page three") {
+		t.Fatalf("qademo.log: %q", got)
+	}
+	before := r.seen(t)
+	r.short = 1
+	r.comments["97775"] = append(r.comments["97775"], fakeComment{105, qa, qaMail, "x"})
+	if _, err := r.run(t); err == nil {
+		t.Fatal("a short read ran clean")
+	}
+	if got := r.lines(t, "crius.log"); len(got) != 1 || !strings.Contains(got[0], "read 6 comments of 7") {
+		t.Fatalf("crius.log: %q", got)
+	}
+	if r.seen(t) != before || len(r.lines(t, "qademo.log")) != 1 {
+		t.Fatal("a short read marked or posted")
+	}
+}
+
+// A line the bus refuses (a log here that is only a copy of a bus elsewhere) is loud, and the comment stays unseen so
+// the next run, with the bus fixed, posts it.
+func TestARefusedLineLeavesTheCommentUnseen(t *testing.T) {
+	r := newRig(t)
+	r.comments["97775"] = []fakeComment{{100, qa, qaMail, "old"}}
+	r.run(t)
+	testutil.Write(t, filepath.Join(r.home, "bus", "qademo.log.remote"), "use the far wrapper\n")
+	r.comments["97775"] = append(r.comments["97775"], fakeComment{101, qa, qaMail, "new"})
+	if _, err := r.run(t); err == nil {
+		t.Fatal("a refused line ran clean")
+	}
+	if got := r.lines(t, "crius.log"); len(got) != 1 || !strings.Contains(got[0], "comment 101") {
+		t.Fatalf("crius.log: %q", got)
+	}
+	if strings.Contains(r.seen(t), "101") {
+		t.Fatal("a comment not posted is marked seen")
+	}
+	os.Remove(filepath.Join(r.home, "bus", "qademo.log.remote"))
+	if out, err := r.run(t); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got := r.lines(t, "qademo.log"); len(got) != 1 || !strings.Contains(got[0], "97775#101") {
+		t.Fatalf("qademo.log: %q", got)
 	}
 }
