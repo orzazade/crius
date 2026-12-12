@@ -170,6 +170,13 @@ func betStalls(d Deps, typed map[string]time.Time, park parked) betLook {
 			if err == nil && !found {
 				err = os.ErrNotExist
 			}
+			if err == nil {
+				// A lead posts to whoever it answers (crius-next:build -> crius:lead lands in crius.log): its line on any
+				// bus log is its own line (12-12: flagged stalled while it posted on crius.log at 09:01 and 12:11).
+				var more [][]string
+				more, err = otherBusLines(d.Home, p+".log")
+				lines = append(lines, more...)
+			}
 			if err != nil {
 				unread(key, "the bus of bet "+p+" ("+log+"): "+err.Error())
 				continue
@@ -339,4 +346,24 @@ func betOnBox(d Deps, bt bet, leads map[string]string) ([][]string, time.Time, f
 		return goal.ParseGoal(text)
 	}
 	return parseBusLines(got.Bus), got.Commit, readGoal, nil
+}
+
+// otherBusLines gives the parsed lines of every bus log in home/bus except skip (the caller read it already).
+func otherBusLines(home, skip string) ([][]string, error) {
+	logs, err := filepath.Glob(filepath.Join(home, "bus", "*.log"))
+	if err != nil {
+		return nil, err
+	}
+	var lines [][]string
+	for _, l := range logs {
+		if filepath.Base(l) == skip {
+			continue
+		}
+		b, err := os.ReadFile(l)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, parseBusLines(b)...)
+	}
+	return lines, nil
 }

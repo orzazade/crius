@@ -49,7 +49,13 @@ func betsCmd(args []string, stdout, stderr io.Writer) int {
 // lastCommit gives when repo's newest commit on a local branch was made, at or before until (zero when none). The path
 // must be the top of its own git repo: git would otherwise read a repo above it (the home folder may be one), and a
 // commit there would hide a stall.
+// "<repo>#<pattern>" counts only the branches matching pattern (crius-next/*): a repo shared with other teams.
 func lastCommit(repo string, until time.Time) (time.Time, error) {
+	repo, pattern, _ := strings.Cut(repo, "#")
+	branches := "--branches"
+	if pattern != "" {
+		branches = "--branches=" + pattern
+	}
 	top, err := gitIn(repo, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return time.Time{}, fmt.Errorf("git -C %s rev-parse: %v: %s", repo, err, strings.TrimSpace(string(top)))
@@ -62,7 +68,7 @@ func lastCommit(repo string, until time.Time) (time.Time, error) {
 	if fi, err := os.Stat(got); err != nil || !os.SameFile(fi, want) { // the same folder, whatever case or link names it
 		return time.Time{}, fmt.Errorf("%s is not the top of a git repo (git finds %s)", repo, got)
 	}
-	out, err := gitIn(repo, "log", "--branches", "-1", "--format=%ct", "--until="+until.Format(time.RFC3339))
+	out, err := gitIn(repo, "log", branches, "-1", "--format=%ct", "--until="+until.Format(time.RFC3339))
 	if err != nil {
 		return time.Time{}, fmt.Errorf("git -C %s log: %v: %s", repo, err, strings.TrimSpace(string(out)))
 	}

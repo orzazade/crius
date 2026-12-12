@@ -169,3 +169,29 @@ func TestTheBoxScriptReadsGoalBusAndCommit(t *testing.T) {
 		t.Errorf("output with no end line must be an error, got %v", err)
 	}
 }
+
+// A repo shared with other teams counts only its bet's branches: "<repo>#crius-next/*" reads the commits on branches
+// under crius-next/ (12-12: the crius-next lead's crius work is on crius-next/* branches of the crius repo).
+func TestLastCommitCanCountOnlyTheBranchesUnderAPattern(t *testing.T) {
+	root, _ := testutil.Temp(t)
+	repo := testutil.GitRepo(t, filepath.Join(root, "repo"))
+	at := func(h int) time.Time { return time.Date(2026, 12, 10, h, 0, 0, 0, time.Local) }
+	commit := func(when time.Time, file string) {
+		t.Setenv("GIT_COMMITTER_DATE", when.Format(time.RFC3339))
+		t.Setenv("GIT_AUTHOR_DATE", when.Format(time.RFC3339))
+		testutil.Write(t, filepath.Join(repo, file), file)
+		testutil.CommitAll(t, repo)
+	}
+	commit(at(9), "a")
+	testutil.Git(t, repo, "checkout", "-q", "-b", "crius-next/x")
+	commit(at(10), "b")
+	testutil.Git(t, repo, "checkout", "-q", "-b", "other/y")
+	commit(at(13), "c")
+	got, err := lastCommit(repo+"#crius-next/*", at(14))
+	if err != nil || !got.Equal(at(10)) {
+		t.Fatalf("crius-next/* only: got %s, %v; want %s (other/y at 13:00 is another team's)", got, err, at(10))
+	}
+	if got, err := lastCommit(repo, at(14)); err != nil || !got.Equal(at(13)) {
+		t.Fatalf("no pattern still reads every branch: got %s, %v", got, err)
+	}
+}

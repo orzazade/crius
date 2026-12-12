@@ -396,3 +396,22 @@ func TestABetOnAnUnknownBoxIsSaid(t *testing.T) {
 		t.Fatalf("want one line naming the unknown box nobox, got: %q", f.sent)
 	}
 }
+
+// 12-12: the crius-next lead posts to crius:lead, so its lines land in crius.log, not in crius-next.log. A line FROM the
+// lead in any bus log is its own line: it was flagged stalled 2 h while it had posted at 09:01 and 12:11.
+func TestALineFromTheLeadOnAnotherBusKeepsABetQuiet(t *testing.T) {
+	home := betHome(t, "acme-hunt", huntBus, openMilestones, "acme-hunt\n")
+	testutil.Write(t, filepath.Join(home, "bus", "crius.log"),
+		"2026-12-10T15:00 INFO crius:ingest -> acme-hunt:lead — someone else's line, not the lead's\n"+
+			"2026-12-10T15:30 DONE acme-hunt:lead -> crius:lead — wave 3 W3-2 posted to Crius's bus\n")
+	f := &fake{commits: huntCommits()} // last commit 13:54
+	runBets(t, home, f, time.Date(2026, 12, 10, 16, 30, 0, 0, time.Local))
+	if got := stallLines(f.sent, "acme-hunt:lead"); len(got) != 0 {
+		t.Fatalf("a lead that posted on crius.log 60 min ago was flagged: %q", got)
+	}
+	runBets(t, home, f, time.Date(2026, 12, 10, 17, 31, 0, 0, time.Local))
+	got := stallLines(f.sent, "acme-hunt:lead")
+	if len(got) != 1 || !strings.Contains(got[0], "W3-2 posted to Crius's bus") {
+		t.Fatalf("2 h after its crius.log line it is a stall quoting that line, got %q", got)
+	}
+}
