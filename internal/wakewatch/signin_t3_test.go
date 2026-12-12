@@ -157,3 +157,33 @@ func TestUnreadableStoreRequestsAreSaidInTheRow(t *testing.T) {
 		t.Fatalf("week %s (%s), want not known with the failed read", r.Week, r.WeekWhy)
 	}
 }
+
+// 12-12 12:14: "week UNKNOWN max1, last measured 6h ago at 53%" while crius-rec quota and the digest read max1 53% at
+// 12:10. Ingest files a usage-endpoint reading (quota.UsageKind) of each Max login every 10 min; the digest reads it, the
+// week watch read only T3 samples (none for 7 h that morning). A usage sample is a measurement for both.
+func TestAUsageSampleInTheStoreMeasuresTheLoginsWeek(t *testing.T) {
+	withThirdLogin(t)
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "state"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"insert into quota (source_key, ts, account, epoch, seven_day_pct, sample_kind, login) values ('usage:fake1', '" +
+			signinNow.Add(-4*time.Minute).UTC().Format(time.RFC3339) + "', 'max', " + strconv.FormatInt(1795323600, 10) +
+			", 53, 'usage', '0f3b07b4c7f2')",
+		"insert into quota_response (source_key, responded) values ('usage:fake1', 1)",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	w := weekWatch(t, home, nil, nil)
+	if r := rowOf(t, w, "third"); r.Week != WeekOK || r.WeekPct != 53 {
+		t.Fatalf("third: week %s %v%% (%s), want OK at 53%% from the usage sample 4 min old", r.Week, r.WeekPct, r.WeekWhy)
+	}
+}

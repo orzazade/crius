@@ -240,8 +240,9 @@ func readSince(by map[string]*t3Sess, t time.Time) bool {
 
 // T3Lines are the T3 samples of the store in home as spool lines, for a reader of the spools alone (the week watch,
 // wakewatch.Signins): T3 threads have no statusline, so their samples are only in the store (12-06 00:06: max1 read "last
-// measured 27h ago" while a T3 sample 3 min old had it at 78%). Samples of the last eight days; none when home has no
-// store yet (no ingest has run).
+// measured 27h ago" while a T3 sample 3 min old had it at 78%). The usage-endpoint readings ingest files every 10 min
+// (UsageKind) are in it too, so the week watch reads what the digest reads (12-12 12:14: "last measured 6h ago" while
+// a usage reading 4 min old had max1 at 53%). Samples of the last eight days; none when home has no store yet.
 func T3Lines(home string, now time.Time) ([]Line, error) {
 	if _, err := os.Stat(filepath.Join(home, "state", "record.db")); errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -252,8 +253,8 @@ func T3Lines(home string, now time.Time) ([]Line, error) {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.Query("select ts, login, seven_day_pct, epoch, coalesce(responded, 0) from quota"+
-		" left join quota_response using (source_key) where sample_kind = 't3' and login is not null and"+
+	rows, err := db.Query("select ts, login, seven_day_pct, epoch, coalesce(responded, 0), sample_kind from quota"+
+		" left join quota_response using (source_key) where sample_kind in ('t3', '"+UsageKind+"') and login is not null and"+
 		" seven_day_pct is not null and epoch is not null and ts >= ? order by ts", now.Add(-8*24*time.Hour).UTC().Format(time.RFC3339))
 	if err != nil {
 		return nil, err
@@ -264,11 +265,12 @@ func T3Lines(home string, now time.Time) ([]Line, error) {
 		var l Line
 		var seven float64
 		var reset int64
+		var kind string
 		var responded bool
-		if err := rows.Scan(&l.TS, &l.Login, &seven, &reset, &responded); err != nil {
+		if err := rows.Scan(&l.TS, &l.Login, &seven, &reset, &responded, &kind); err != nil {
 			return nil, err
 		}
-		l.Kind, l.RL, l.SevenPct, l.SevenReset, l.Responded = "t3", true, &seven, &reset, &responded
+		l.Kind, l.RL, l.SevenPct, l.SevenReset, l.Responded = kind, true, &seven, &reset, &responded
 		out = append(out, l)
 	}
 	return out, rows.Err()
