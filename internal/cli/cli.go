@@ -864,6 +864,10 @@ func digestCmd(home string, now time.Time, write, printPath bool, stdout, stderr
 		}
 		text += "\n" + keepNames(md, leads)
 	}
+	w.at("crius-host cost")
+	md, err := hostCost(filepath.Join(home, "host", "journal.db"), in.Quota.SevenSince(now.Add(-24*time.Hour)), now)
+	partial = partial || err != nil
+	text += "\n" + keepNames(md, leads)
 	if write {
 		w.at("write report")
 		snap, err := snapshotJSON(r.Snap, known)
