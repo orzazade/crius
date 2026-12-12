@@ -33,3 +33,18 @@ func TestSevenSinceIsTheNewestReadingMinusTheOneClosestToSince(t *testing.T) {
 		t.Fatalf("SevenSince:\n got %+v\nwant %+v", got, want)
 	}
 }
+
+// A reading with no reset time says nothing about a reset: it is never read as a reset at time 0.
+func TestSevenSinceReadsNoResetFromAReadingWithoutOne(t *testing.T) {
+	now := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
+	r := &Report{Now: now, Accounts: []AcctUse{{Login: "c", Name: "max1"}},
+		byLogin: map[string][]sample{"c": {
+			{ts: now.Add(-24 * time.Hour), kind: "usage", seven: sql.NullFloat64{Float64: 20, Valid: true}},
+			{ts: now.Add(-time.Hour), kind: "usage", seven: sql.NullFloat64{Float64: 30, Valid: true},
+				reset: sql.NullInt64{Int64: now.Add(72 * time.Hour).Unix(), Valid: true}},
+		}}}
+	got := r.SevenSince(now.Add(-24 * time.Hour))
+	if len(got) != 1 || got[0].Reset || got[0].Now != 30 || got[0].Then != 20 {
+		t.Fatalf("SevenSince: got %+v, want max1 20 -> 30 with no reset", got)
+	}
+}

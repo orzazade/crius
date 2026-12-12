@@ -36,7 +36,8 @@ func (r *Report) SevenSince(since time.Time) []SevenChange {
 			continue
 		}
 		out = append(out, SevenChange{Login: a.Login, Name: a.Name, Now: newest.seven.Float64, NowAt: newest.ts,
-			Then: then.seven.Float64, ThenAt: then.ts, Reset: math.Abs(float64(newest.reset.Int64-then.reset.Int64)) >= 3600})
+			Then: then.seven.Float64, ThenAt: then.ts, Reset: newest.reset.Valid && then.reset.Valid &&
+				math.Abs(float64(newest.reset.Int64-then.reset.Int64)) >= 3600})
 	}
 	return out
 }
