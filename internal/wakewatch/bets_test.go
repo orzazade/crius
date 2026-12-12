@@ -118,7 +118,9 @@ const buyBus = "2026-12-06T21:52 NEED widget-buy:lead -> crius:lead — Please c
 	"2026-12-07T06:09 INFO tools:build -> widget-buy:lead — my 06:07 INFO went to a typo\n" +
 	"2026-12-07T09:47 INFO tools:build -> widget-buy:lead — Heads-up: the guard goes on now\n"
 
-func TestABetLeadSilentForDaysWhileOthersPostToItIsFlaggedOnce(t *testing.T) {
+// One alarm per stall hid synapse:lead for 32 h (12-11 04:15 .. 12-12 12:17): the one alarm was typed into Crius's tab at
+// 06:18 and scrolled away. A stall that lasts is said again every 6 h (remindAfter).
+func TestABetLeadSilentForDaysWhileOthersPostToItIsRemindedEvery6h(t *testing.T) {
 	home := betHome(t, "widget-buy", buyBus, openMilestones, "# bets\nwidget-buy\n")
 	f := &fake{commits: map[string][]time.Time{"/repos/widget-buy": {time.Date(2026, 12, 6, 22, 14, 7, 0, time.Local)}}}
 	runBets(t, home, f, time.Date(2026, 12, 7, 0, 15, 0, 0, time.Local))
@@ -126,13 +128,14 @@ func TestABetLeadSilentForDaysWhileOthersPostToItIsFlaggedOnce(t *testing.T) {
 	if len(got) != 1 || !strings.Contains(got[0], "phase 2 done") {
 		t.Fatalf("want one stall line for widget-buy:lead quoting its 22:14 INFO, got %q; sent: %q", got, f.sent)
 	}
-	// lines from other roles to it are not its own; a day and more later (past the 12 h window) it is still one alarm
+	// lines from other roles to it are not its own: 06:10 is under 6 h after the 00:15 alarm (still 1), 09:50 is past it
+	// (2), and each later look past 6 h from the last alarm says it again (3, 4)
 	for _, at := range []time.Time{time.Date(2026, 12, 7, 6, 10, 0, 0, time.Local), time.Date(2026, 12, 7, 9, 50, 0, 0, time.Local),
 		time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local), time.Date(2026, 12, 9, 19, 0, 0, 0, time.Local)} {
 		runBets(t, home, f, at)
 	}
-	if got := stallLines(f.sent, "widget-buy:lead"); len(got) != 1 {
-		t.Fatalf("one alarm per stall, got %d: %q", len(got), got)
+	if got := stallLines(f.sent, "widget-buy:lead"); len(got) != 4 {
+		t.Fatalf("an alarm, then one more each 6 h the stall lasts: want 4, got %d: %q", len(got), got)
 	}
 }
 
@@ -413,5 +416,24 @@ func TestALineFromTheLeadOnAnotherBusKeepsABetQuiet(t *testing.T) {
 	got := stallLines(f.sent, "acme-hunt:lead")
 	if len(got) != 1 || !strings.Contains(got[0], "W3-2 posted to Crius's bus") {
 		t.Fatalf("2 h after its crius.log line it is a stall quoting that line, got %q", got)
+	}
+}
+
+// synapse:lead 12-11: a DONE at 04:15 ("Idle for the move"), then nothing for 32 h. Said at 06:16, not again inside 6 h,
+// again at 12:16 and once more 6 h after that.
+func TestASynapseLikeStallIsSaidAgainEvery6hNotEveryRun(t *testing.T) {
+	bus := "2026-12-11T04:15 DONE synapse:lead -> crius:lead — Idle for the move: no background job, no open question\n"
+	home := betHome(t, "synapse", bus, openMilestones, "synapse\n")
+	f := &fake{commits: map[string][]time.Time{"/repos/synapse": {time.Date(2026, 12, 11, 4, 15, 0, 0, time.Local)}}}
+	at := func(d, h, m int) time.Time { return time.Date(2026, 12, d, h, m, 0, 0, time.Local) }
+	want := []struct {
+		at time.Time
+		n  int
+	}{{at(11, 6, 16), 1}, {at(11, 6, 21), 1}, {at(11, 12, 15), 1}, {at(11, 12, 16), 2}, {at(11, 12, 21), 2}, {at(11, 18, 16), 3}}
+	for _, w := range want {
+		runBets(t, home, f, w.at)
+		if got := stallLines(f.sent, "synapse:lead"); len(got) != w.n {
+			t.Fatalf("at %s: want %d stall line(s), got %d: %q", w.at.Format("01-02 15:04"), w.n, len(got), got)
+		}
 	}
 }

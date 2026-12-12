@@ -20,6 +20,10 @@ import (
 // and twice on 12-10, while every other check looked at a live session, a tab or a line to Crius).
 const stallAfter = 2 * time.Hour
 
+// remindAfter is how long a stall alarm stands before it is said again while the stall lasts: one alarm typed into
+// Crius's tab scrolls away (synapse:lead sat 32 h after one alarm, 12-11 06:18 .. 12-12 12:17).
+const remindAfter = 6 * time.Hour
+
 // BetsFile is the list of the bet projects: one project (its bus name) per line, # starts a comment. Paths after the
 // name are more repos whose commits count for it, beside the repos= of its projects.toml entry ("~/" is the home
 // folder). "@box" (a machine of Remotes) says the bet's live bus is on that box: its GOAL, bus and the repos named are
@@ -101,8 +105,8 @@ type betLook struct {
 // betStalls gives one alert per stall of a bet's lead (each leads= role of a project in BetsFile): its GOAL block has
 // a milestone not done ([ ] or [~]), and it has posted no line on its project's bus and no commit landed in the
 // project's repos for stallAfter. Whether its session lives, idles, waits or was settled does not count: those are what
-// hid the 12-07..12-10 stalls. Run types a "stall:<role>" key once and keeps it while the stall lasts; a line or commit
-// of the role dated after that alarm (typed, Run's st.Typed) makes the next stall a new one. The key holds no stall start:
+// hid the 12-07..12-10 stalls. Run types a "stall:<role>" key and keeps it while the stall lasts, saying it again each
+// remindAfter; a line or commit of the role dated after that alarm (typed, Run's st.Typed) makes the next stall a new one. The key holds no stall start:
 // a newest commit that goes (a deleted branch) would move the start back and alarm again for the same stall. A lead
 // parked in ~/.crius/parked or by its GOAL ("Next: PARKED …") is not watched. A list, projects.toml, bus, GOAL block or
 // repo that cannot be read is an alert of its own (bet-unread:<project> keeps that project's stall keys), and that
@@ -256,7 +260,7 @@ func betStalls(d Deps, typed map[string]time.Time, park parked) betLook {
 				ago = "for " + quietFor(quiet)
 			}
 			sk := "stall:" + who
-			if at, ok := typed[sk]; ok && since.After(at) { // a line or commit after the last alarm: a new stall
+			if at, ok := typed[sk]; ok && (since.After(at) || d.Now.Sub(at) >= remindAfter) { // a new stall, or one said 6 h ago
 				delete(typed, sk)
 			}
 			text := fmt.Sprintf("bet %s stalled: no bus line from it and no commit in %s's repos %s, with %d open GOAL milestone(s); its last line: %s",
